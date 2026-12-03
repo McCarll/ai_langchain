@@ -1,0 +1,66 @@
+# Milvus standalone + Stage 1 chatbot.
+#
+#   docker compose up -d milvus                 # start the vector database
+#   docker compose run --rm stage1 chat         # runs the one-shot `stage1-ingest` first
+#   docker compose run --rm stage1 ingest       # re-ingest manually (idempotent)
+#
+# Without Docker, Stage 1 runs on Milvus Lite (a local file) - see stage1/README.md.
+
+x-stage1: &stage1
+  build:
+    context: ./stage1
+    args:
+      SPACY_MODEL: en_core_web_sm
+  image: ai-langchain/stage1:local
+  env_file:
+    - path: ./stage1/.env
+      required: false
+  environment:
+    VECTOR_DB_URI: http://milvus:19530
+  volumes:
+    - stage1_var:/app/var
+
+services:
+  # Single-container Milvus standalone: embedded etcd + local storage
+  # (the MinIO image is no longer published, so it is not used).
+  milvus:
+    image: milvusdb/milvus:v2.5.4
+    command: ["milvus", "run", "standalone"]
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      ETCD_USE_EMBED: "true"
+      ETCD_DATA_DIR: /var/lib/milvus/etcd
+      COMMON_STORAGETYPE: local
+    volumes:
+      - milvus_data:/var/lib/milvus
+    ports:
+      - "19530:19530"
+      - "9091:9091"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 15s
+      start_period: 60s
+      timeout: 20s
+      retries: 5
+
+  # One-shot: SQL schema/seed + docs -> Milvus. Idempotent, so it is safe on every start.
+  stage1-ingest:
+    <<: *stage1
+    command: ["ingest"]
+    restart: "no"
+    depends_on:
+      milvus:
+        condition: service_healthy
+
+  stage1:
+    <<: *stage1
+    stdin_open: true
+    tty: true
+    depends_on:
+      stage1-ingest:
+        condition: service_completed_successfully
+
+volumes:
+  milvus_data:
+  stage1_var:

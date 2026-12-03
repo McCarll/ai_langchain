@@ -1,0 +1,110 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "parking-bot"
+version = "0.1.0"
+description = "Stage 1: RAG chatbot for parking information and reservation intake (LangChain + LangGraph + Milvus)."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "langchain-core>=1.0,<2",
+    "langchain-openai>=1.0,<2",
+    "langchain-text-splitters>=1.0,<2",
+    "langchain-milvus>=0.3,<1",
+    "pymilvus[milvus-lite]>=2.5",
+    "langgraph>=1.0,<2",
+    "langgraph-checkpoint-sqlite>=3.0,<4",
+    "sqlalchemy>=2.0,<3",
+    "pydantic>=2.7,<3",
+    "pydantic-settings>=2.3,<3",
+    "presidio-analyzer>=2.2,<3",
+    "presidio-anonymizer>=2.2,<3",
+]
+
+[project.optional-dependencies]
+# Small spaCy model used by Presidio. Swap for en_core_web_lg in production
+# (set SPACY_MODEL=en_core_web_lg and install it with `python -m spacy download`).
+nlp = [
+    "en_core_web_sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl",
+]
+dev = [
+    "pytest>=8",
+    "pytest-cov>=5",
+    "ruff>=0.6",
+    "mypy>=1.10",
+]
+
+[project.scripts]
+parking-bot = "parking_bot.cli:main"
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/parking_bot"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra --strict-markers"
+markers = [
+    "presidio: requires presidio + spaCy model (skipped automatically when unavailable)",
+    "milvus: requires Milvus Lite (skipped automatically when unavailable)",
+]
+filterwarnings = [
+    "error::ResourceWarning",  # unclosed SQLite connections are bugs
+    "ignore::DeprecationWarning:pkg_resources.*",
+    "ignore::DeprecationWarning:milvus_lite.*",
+    # third-party, Python 3.14 only: langsmith calls asyncio.iscoroutinefunction
+    "ignore:'asyncio.iscoroutinefunction' is deprecated:DeprecationWarning:langsmith.*",
+]
+
+[tool.coverage.run]
+source = ["parking_bot"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 90
+show_missing = true
+skip_covered = true
+
+[tool.mypy]
+python_version = "3.11"
+files = ["src"]
+ignore_missing_imports = true
+warn_unused_ignores = true
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests", "eval"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W",   # pycodestyle
+    "F",        # pyflakes
+    "I",        # isort
+    "B",        # bugbear
+    "UP",       # pyupgrade
+    "SIM",      # simplify
+    "N",        # pep8-naming
+    "RUF",      # ruff-specific
+    "PTH",      # use pathlib
+    "C4",       # comprehensions
+    "PL",       # pylint subset
+]
+ignore = [
+    "PLR0913",  # dependency-injected constructors legitimately take many args
+    "PLR2004",  # magic values are fine in tests / thresholds
+    "RUF001",   # allow unicode punctuation in prompts
+    "PLC0415",  # deliberate lazy imports of heavy optional deps (OpenAI, Milvus, spaCy)
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["PLR2004", "PLC0415", "PLR0917"]  # pytest fixtures are positional
+
+[tool.ruff.lint.isort]
+known-first-party = ["parking_bot"]

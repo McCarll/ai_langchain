@@ -18,7 +18,8 @@ from __future__ import annotations
 import re
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field, fields
 from typing import Any
 
@@ -39,7 +40,7 @@ from parking_bot.vectorstore import KnowledgeBase
 from sqlalchemy import Engine
 
 from parking_admin.config import AdminSettings
-from parking_admin.hitl_graph import build_hitl_graph
+from parking_admin.hitl_graph import GraphFactory, build_hitl_graph
 from parking_admin.messages import HELP_LINE, compose_user_message
 from parking_admin.models import OutcomeKind, ResumeSignal
 from parking_admin.store import EscalationStore
@@ -93,6 +94,41 @@ def _minutes_ago(record: ReservationRecord, now_value: Any) -> str:
     return f" (submitted {minutes} min ago)"
 
 
+class ThreadLocks:
+    """One lock per conversation, kept only while someone holds or waits for it.
+
+    A plain ``dict`` of locks grows by one entry per thread id ever seen (unbounded
+    in a long-running server); here the entry is reference-counted and removed when
+    the last user leaves, so the size is bounded by the number of concurrent turns.
+    """
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._entries: dict[str, tuple[threading.Lock, int]] = {}
+
+    @contextmanager
+    def hold(self, thread_id: str) -> Iterator[None]:
+        with self._guard:
+            lock, users = self._entries.get(thread_id, (None, 0))
+            if lock is None:
+                lock = threading.Lock()
+            self._entries[thread_id] = (lock, users + 1)
+        try:
+            with lock:
+                yield
+        finally:
+            with self._guard:
+                _, users = self._entries[thread_id]
+                if users <= 1:
+                    del self._entries[thread_id]
+                else:
+                    self._entries[thread_id] = (lock, users - 1)
+
+    def __len__(self) -> int:
+        with self._guard:
+            return len(self._entries)
+
+
 class HitlChatbot:
     def __init__(
         self,
@@ -112,8 +148,7 @@ class HitlChatbot:
         #: ``None``: only the admin worker's sweep marks timeouts
         self.decision_timeout_s = decision_timeout_s
         self._closers = list(closers)
-        self._locks: dict[str, threading.Lock] = {}
-        self._locks_guard = threading.Lock()
+        self._locks = ThreadLocks()
 
     def close(self) -> None:
         self.inner.close()
@@ -121,9 +156,9 @@ class HitlChatbot:
             self._closers.pop()()
 
     # ----------------------------------------------------------- internals
-    def _lock(self, thread_id: str) -> threading.Lock:
-        with self._locks_guard:
-            return self._locks.setdefault(thread_id, threading.Lock())
+    def _lock(self, thread_id: str) -> AbstractContextManager[None]:
+        """``with self._lock(thread_id):`` serialises one conversation."""
+        return self._locks.hold(thread_id)
 
     @staticmethod
     def _cfg(thread_id: str) -> RunnableConfig:
@@ -251,7 +286,16 @@ def build_hitl_chatbot(
     clock: Clock | None = None,
     store: EscalationStore | None = None,
     admin_repo: ReservationAdminRepository | None = None,
+    graph_factory: GraphFactory | None = None,
+    chatbot_cls: Callable[..., HitlChatbot] = HitlChatbot,
 ) -> HitlChatbot:
+    """Wire the HITL chatbot.
+
+    ``graph_factory`` (default ``build_hitl_graph``) and ``chatbot_cls`` let a later
+    stage extend the parent graph / the chatbot without copying this wiring; the
+    factory gets the same arguments as ``build_hitl_graph``.
+    """
+    factory: GraphFactory = graph_factory or build_hitl_graph
     closers: list[Callable[[], None]] = []
     if repository is None:
         repository = create_repository(settings)
@@ -263,7 +307,7 @@ def build_hitl_chatbot(
     hitl_store, hitl_admin_repo, hitl_clock = store, admin_repo, clock
 
     def graph_builder(deps: GraphDependencies, cp: BaseCheckpointSaver) -> CompiledStateGraph:
-        return build_hitl_graph(
+        return factory(
             deps,
             cp,
             store=hitl_store,
@@ -283,7 +327,7 @@ def build_hitl_chatbot(
         clock=clock,
         graph_builder=graph_builder,
     )
-    return HitlChatbot(
+    return chatbot_cls(
         inner,
         admin_repo,
         store,

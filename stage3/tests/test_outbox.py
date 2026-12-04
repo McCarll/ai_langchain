@@ -140,3 +140,98 @@ def test_ensure_schema_is_idempotent_and_parallel_safe(tmp_path):
     ExportStore.ensure_schema(engine)
     engine.dispose()
     assert errors == []
+
+
+def test_claim_by_id_is_leased_once(store):
+    store.enqueue(1, NOW)
+    store.enqueue(2, NOW)
+    assert store.claim(3, NOW) is None  # never queued
+    first = store.claim(2, NOW, lease_s=60)
+    assert first is not None and first.reservation_id == 2
+    assert store.claim(2, NOW) is None  # leased to the first claimer
+    assert [e.reservation_id for e in store.claim_due(NOW)] == [1]  # the worker skips it
+    again = store.claim(2, NOW + timedelta(seconds=61))
+    assert again is not None  # the lease of a crashed claimer runs out
+
+
+def test_claim_by_id_respects_final_states_and_back_off(store):
+    store.enqueue(1, NOW)
+    store.mark_written(1, "written", "mcp", NOW)
+    assert store.claim(1, NOW + timedelta(hours=1)) is None  # final
+    store.enqueue(2, NOW)
+    store.mark_failed(2, "unreachable: ConnectError", NOW, max_attempts=5)
+    assert store.claim(2, NOW) is None  # waiting for the retry back-off
+    assert store.claim(2, NOW + timedelta(seconds=3)) is not None
+
+
+def test_concurrent_claim_by_id_has_one_winner(tmp_path):
+    engine = create_db_engine(f"sqlite:///{tmp_path / 'claim.db'}")
+    try:
+        from parking_bot.db import create_session_factory
+
+        ExportStore.ensure_schema(engine)
+        store = ExportStore(create_session_factory(engine))
+        store.enqueue(5, NOW)
+        wins: list[bool] = []
+        barrier = threading.Barrier(6)
+
+        def claimer() -> None:
+            barrier.wait()
+            wins.append(store.claim(5, NOW) is not None)
+
+        threads = [threading.Thread(target=claimer) for _ in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert wins.count(True) == 1
+    finally:
+        engine.dispose()
+
+
+def test_mark_failed_under_write_contention_never_raises_database_locked(tmp_path):
+    # Regression: mark_failed reads the row and then writes it. As a deferred
+    # transaction it failed with "database is locked" (SQLITE_BUSY_SNAPSHOT, no busy
+    # handler) whenever another connection committed in between - ~80 % of calls in
+    # this set-up before the fix. BEGIN IMMEDIATE takes the write lock first.
+    from parking_bot.db import create_session_factory
+
+    engine = create_db_engine(f"sqlite:///{tmp_path / 'contention.db'}")
+    try:
+        ExportStore.ensure_schema(engine)
+        store = ExportStore(create_session_factory(engine))
+        total = 240
+        for rid in range(1, total + 1):
+            store.enqueue(rid, NOW)
+        errors: list[BaseException] = []
+        results: list[str | None] = []
+        lock = threading.Lock()
+
+        def writer():
+            for rid in range(1, total + 1, 2):  # odd ids
+                store.mark_written(rid, "written", "http", NOW)
+
+        def failer(start: int):
+            for rid in range(start, total + 1, 4):  # even ids, split in two
+                try:
+                    status = store.mark_failed(rid, "unreachable: x", NOW, max_attempts=5)
+                except Exception as exc:
+                    with lock:
+                        errors.append(exc)
+                else:
+                    with lock:
+                        results.append(status)
+
+        threads = [threading.Thread(target=writer)] + [
+            threading.Thread(target=failer, args=(s,)) for s in (2, 4)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert errors == []
+        assert results == ["queued"] * (total // 2)
+        assert store.counts()["written"] == total // 2
+        assert all(store.get(rid).attempts == 1 for rid in range(2, total + 1, 2))
+    finally:
+        engine.dispose()

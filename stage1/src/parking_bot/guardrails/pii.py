@@ -176,6 +176,9 @@ def _is_false_positive(span: PIISpan) -> bool:
     if span.entity_type == "CAR_PLATE":
         return bool(SPACE_ID_PATTERN.match(span.text.strip()))
     if span.entity_type == "PERSON":
+        # Lower-case "max" is the abbreviation ("max. 28 EUR"), not the given name "Max".
+        if span.text.strip(" .:") == "max":
+            return True
         first = re.split(r"\W+", span.text.strip().lower(), maxsplit=1)[0]
         return first in NON_PERSON_TERMS
     return False

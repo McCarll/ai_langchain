@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from parking_bot.db import run_schema_transaction
+from parking_bot.db.session import SQLITE_BEGIN_OPTION
 from sqlalchemy import DateTime, Engine, Integer, String, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
@@ -102,8 +103,19 @@ class EscalationStore:
         run_schema_transaction(engine, _Base.metadata.create_all)
 
     @contextmanager
-    def _tx(self) -> Iterator[Session]:
+    def _tx(self, *, immediate: bool = False) -> Iterator[Session]:
+        """One transaction; ``immediate``: take the write lock before the first read.
+
+        A read-then-write transaction must be ``immediate`` on SQLite: a deferred one
+        that read a WAL snapshot and then writes after another connection committed
+        fails at once with ``database is locked`` (SQLITE_BUSY_SNAPSHOT, for which
+        the busy handler is not used). Same mechanism as stage 1's
+        ``create_reservation`` and ``run_schema_transaction``; other dialects lock
+        the row with ``FOR UPDATE`` instead (the option is ignored there).
+        """
         with self._session_factory() as session, session.begin():
+            if immediate:
+                session.connection(execution_options={SQLITE_BEGIN_OPTION: "IMMEDIATE"})
             yield session
 
     def _cas(self, reservation_id: int, *conditions, **values) -> bool:
@@ -203,8 +215,8 @@ class EscalationStore:
         ``queued``: retry after the back-off; ``failed``: ``max_attempts`` reached,
         the request is reported as degraded and still retried every ``max_backoff_s``.
         """
-        with self._tx() as session:
-            row = session.get(EscalationRow, reservation_id)
+        with self._tx(immediate=True) as session:
+            row = session.get(EscalationRow, reservation_id, with_for_update=True)
             if row is None or row.status not in RETRYING:
                 return None
             row.attempts += 1

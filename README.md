@@ -9,8 +9,9 @@ reservation details over several turns of conversation. Guardrails protect sensi
 | [`stage1/`](stage1/README.md) | RAG chatbot: info answers, reservation slot filling, guardrails, evaluation | implemented |
 | [`stage2/`](stage2/README.md) | Human-in-the-loop admin agent: a second LangChain agent, admin REST API, console/Telegram notifier, LangGraph `interrupt()` / `Command(resume=...)` | implemented |
 | [`stage3/`](stage3/README.md) | Approved reservations written to a text file by a secured MCP server (official MCP Python SDK, streamable HTTP, Bearer key, idempotent journal, outbox + retries) | implemented |
+| [`stage4/`](stage4/README.md) | One LangGraph for the whole pipeline: chat (stage 1 subgraph) -> admin approval (interrupt) -> MCP recording node; orchestrator API, resumer, traces, load tests | implemented |
 
-Presentations (5 slides each, with speaker notes in the .pptx): Stage 1 [pptx](stage1/docs/CityPark_Presentation.pptx) / [pdf](stage1/docs/CityPark_Presentation.pdf); Stage 2 [pptx](stage2/docs/CityPark_Stage2_Presentation.pptx) / [pdf](stage2/docs/CityPark_Stage2_Presentation.pdf); Stage 3 [pptx](stage3/docs/CityPark_Stage3_Presentation.pptx) / [pdf](stage3/docs/CityPark_Stage3_Presentation.pdf).
+Presentations (5 slides each, with speaker notes in the .pptx): Stage 1 [pptx](stage1/docs/CityPark_Presentation.pptx) / [pdf](stage1/docs/CityPark_Presentation.pdf); Stage 2 [pptx](stage2/docs/CityPark_Stage2_Presentation.pptx) / [pdf](stage2/docs/CityPark_Stage2_Presentation.pdf); Stage 3 [pptx](stage3/docs/CityPark_Stage3_Presentation.pptx) / [pdf](stage3/docs/CityPark_Stage3_Presentation.pdf); Stage 4 [pptx](stage4/docs/CityPark_Stage4_Presentation.pptx) / [pdf](stage4/docs/CityPark_Stage4_Presentation.pdf).
 
 ## Architecture (Stage 1)
 
@@ -139,6 +140,43 @@ parking-mcp serve-mcp                             # terminal 1 (MCP_API_KEY in s
 parking-mcp serve-admin                           # terminal 2 (stage 2 admin API + exporter)
 ```
 
+## One LangGraph for the whole pipeline (Stage 4)
+
+Stage 4 orchestrates everything in a single graph, run by one orchestrator process
+(`parking-pipeline serve`: customer chat API + admin API + worker + resumer + MCP client):
+
+```mermaid
+flowchart LR
+    C([customer<br/>POST /chat]) --> CH
+    subgraph G[pipeline graph · SqliteSaver]
+        CH[chat<br/>stage 1 graph as subgraph] -->|new confirmed booking| Q[queue_for_admin<br/>escalation outbox]
+        CH -->|otherwise| E1((END))
+        Q --> AW[await_admin<br/>interrupt]
+        AW -->|approved| RR[record_reservation<br/>outbox claim + MCP write]
+        AW -->|rejected / timeout / detached| E2((END))
+        RR -->|written / duplicate| E3((END))
+        RR -->|MCP unreachable| DR[defer_recording] --> E4((END))
+    end
+    A([admin agent + human<br/>REST / Telegram]) -->|decide CAS| DB[(SQLite)]
+    DB -->|resumer: decided| AW
+    RR --> M[MCP server] --> F[(confirmed_reservations.txt)]
+```
+
+The recording node uses the stage 3 outbox row and lease, so the graph and the worker can
+never both write a reservation; the MCP journal turns a retried write into `duplicate`.
+A load harness (`stage4/eval/run_load_test.py`) measures the chatbot, the administrator
+confirmation (CAS races), MCP recording (in process, real HTTP, outage) and N customers end
+to end, and checks integrity invariants ([report](stage4/eval/load_report.md)).
+
+```bash
+cd stage4
+pip install -e "../stage1[nlp]" && pip install -e ../stage2 && pip install -e ../stage3 && pip install -e ".[dev]"
+parking-pipeline demo --offline --scenario approve   # or reject | timeout | mcp-down | restart | duplicate
+python eval/run_load_test.py --profile smoke         # offline load test, < 30 s
+parking-pipeline serve                               # needs the OpenAI key + 3 distinct keys (see stage4/README.md)
+parking-pipeline chat                                # customer REPL (HTTP client of serve)
+```
+
 ## Quick start
 
 ```bash
@@ -164,6 +202,10 @@ cp stage3/.env.example stage3/.env   # set MCP_API_KEY (>= 32 random characters)
 docker compose up -d admin-api        # db-init + mcp-server + admin API on :8000 (requests appear in its log)
 docker compose run --rm hitl-chat     # stage 2 customer chat that waits for the administrator
 docker compose exec mcp-server cat /app/exports/confirmed_reservations.txt
+
+cp stage4/.env.example stage4/.env   # set PIPELINE_CHAT_KEY (>= 16 random characters, distinct)
+docker compose up -d orchestrator     # stage 4: the whole pipeline on :8080 (pipeline-init + mcp-server first)
+docker compose run --rm chat          # customer REPL against the orchestrator
 ```
 
 ## Repository layout
@@ -171,16 +213,18 @@ docker compose exec mcp-server cat /app/exports/confirmed_reservations.txt
 ```
 .
 ├── docker-compose.yml        # Milvus + stage1-ingest + stage1 + db-init + mcp-server + admin-api + hitl-chat
-├── .dockerignore             # for stage2/ and stage3/Dockerfile (build context = repository root)
+│                             #   + pipeline-init + orchestrator + chat (stage 4)
+├── .dockerignore             # for stage2/3/4 Dockerfiles (build context = repository root)
 ├── .github/workflows/ci.yml  # ruff + mypy + pytest (+ offline eval/demo, docker build), matrix
 ├── stage1/                   # RAG chatbot (see stage1/README.md)
 ├── stage2/                   # human-in-the-loop admin agent (see stage2/README.md)
-└── stage3/                   # MCP server for confirmed reservations (see stage3/README.md)
+├── stage3/                   # MCP server for confirmed reservations (see stage3/README.md)
+└── stage4/                   # one LangGraph orchestrating stages 1-3 (see stage4/README.md)
 ```
 
 ## CI
 
-GitHub Actions runs a matrix over `stage1`, `stage2` and `stage3` and Python 3.11/3.12. Each stage
+GitHub Actions runs a matrix over `stage1` to `stage4` and Python 3.11/3.12. Each stage
 runs `ruff check`, `ruff format --check`, `mypy` and `pytest --cov` (90% floor).
 
 * Stage 1 also checks that the Presidio/Milvus tests were not skipped and runs the
@@ -194,9 +238,16 @@ runs `ruff check`, `ruff format --check`, `mypy` and `pytest --cov` (90% floor).
   `serve-admin` + `serve-mcp` end to end) and multi-process file writers. It then runs the
   four offline demo scenarios, the offline MCP evaluation, a `serve-mcp` smoke test
   (`/health` ok, unauthenticated `POST /mcp` = 401) and `bandit`.
+* Stage 4 installs stages 1-3 first. Its tests include integration scenarios through the
+  real pipeline graph and a cross-process test (`serve --offline` + `serve-mcp`, kill -9
+  and restart of the orchestrator). It then runs the six offline demo scenarios, the
+  offline pipeline evaluation, the smoke load test (fails on an invariant violation) and
+  `bandit`.
 
 The evaluation reports go to the job summary. The Docker images are then built and
-smoke-tested (stage 1 with `ingest`, stage 2 with `demo --offline`, stage 3 with
+smoke-tested (stage 1 with `ingest`, stage 2 with `demo --offline`, stages 3 and 4 with
 `demo --offline --scenario mcp-down`); the job also validates `docker compose config` and
-checks `/health` of running `serve` (stage 2) and `serve-mcp` (stage 3, plus 401 without
-the key) containers.
+checks `/health` of running `serve` (stage 2), `serve-mcp` (stage 3, plus 401 without
+the key) and `parking-pipeline serve --offline` (stage 4, plus 401/200 on `/chat`, 403 for
+a forged conversation token, 404 for `/docs`)
+containers. The workflow has not been run on GitHub for stage 4 yet.

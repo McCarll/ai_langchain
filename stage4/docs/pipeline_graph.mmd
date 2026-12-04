@@ -1,0 +1,25 @@
+---
+config:
+  flowchart:
+    curve: linear
+---
+graph TD;
+	__start__([<p>__start__</p>]):::first
+	chat(chat)
+	queue_for_admin(queue_for_admin)
+	await_admin(await_admin)
+	record_reservation(record_reservation)
+	defer_recording(defer_recording)
+	__end__([<p>__end__</p>]):::last
+	__start__ --> chat;
+	await_admin -. &nbsp;end&nbsp; .-> __end__;
+	await_admin -. &nbsp;record&nbsp; .-> record_reservation;
+	chat -. &nbsp;done&nbsp; .-> __end__;
+	chat -. &nbsp;queue&nbsp; .-> queue_for_admin;
+	queue_for_admin --> await_admin;
+	record_reservation -. &nbsp;done&nbsp; .-> __end__;
+	record_reservation -. &nbsp;deferred&nbsp; .-> defer_recording;
+	defer_recording --> __end__;
+	classDef default fill:#f2f0ff,line-height:1.2
+	classDef first fill-opacity:0
+	classDef last fill:#bfb6fc

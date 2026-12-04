@@ -409,13 +409,20 @@ All compose services share the `parking_var` volume, so they share one SQLite da
 `hitl-chat` waits for `stage1-ingest` and a healthy `admin-api`. Schema set-up runs in one
 `BEGIN IMMEDIATE` transaction with lock retries, so services that still start at the same
 time (e.g. `stage1-ingest` and `db-init`) neither fail with "database is locked" nor seed
-twice. The Docker `HEALTHCHECK` is liveness only; `degraded` is visible in the `/health`
+twice. Store updates that read a row and then write it (`EscalationStore.mark_failed`)
+also start with `BEGIN IMMEDIATE`: as deferred transactions they failed with "database is
+locked" whenever another connection committed between the read and the write (found by
+stage 4's load test; regression test in `tests/test_store.py`). The Docker `HEALTHCHECK` is liveness only; `degraded` is visible in the `/health`
 body and the logs. SQLite WAL needs a local volume (not a network file system).
 
 ## Known limitations
 
 * Exactly one chat process per checkpoint database. Resumes are serialised per thread
-  inside that process, and the admin process never resumes graphs.
+  inside that process (a lock per conversation, kept only while a turn runs), and the
+  admin process never resumes graphs.
+* `opentelemetry-api` is pinned `<1.46` in `pyproject.toml`: fastapi 0.165's built-in
+  telemetry passes positional arguments that 1.46 made keyword-only, which made every
+  API request fail with 500 in a fresh install. Remove the pin once fastapi is fixed.
 * One `serve` process per database is the supported set-up: sends are leased, but agent
   proposals live in that process's memory (lost on restart; the admin then sends the
   explicit command).

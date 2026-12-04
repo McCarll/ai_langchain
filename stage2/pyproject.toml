@@ -13,6 +13,11 @@ dependencies = [
     # Stage 1 is a dependency, not a copy: install it first with `pip install -e ../stage1`.
     "parking-bot>=0.1",
     "fastapi>=0.115,<1",
+    # fastapi 0.165's built-in telemetry calls opentelemetry._logs.get_logger() with
+    # positional arguments; opentelemetry-api 1.46.0 made them keyword-only, so every
+    # request fails with a TypeError (seen in a fresh Docker build on 2026-12-04).
+    # Same bound as stage 4; the Dockerfiles install from these pyproject files.
+    "opentelemetry-api>=1.44,<1.46",
     "uvicorn>=0.30",
     "httpx>=0.27",
     "pydantic>=2.7,<3",

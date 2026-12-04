@@ -1,0 +1,47 @@
+---
+config:
+  flowchart:
+    curve: linear
+---
+graph TD;
+	__start__([<p>__start__</p>]):::first
+	queue_for_admin(queue_for_admin)
+	await_admin(await_admin)
+	record_reservation(record_reservation)
+	defer_recording(defer_recording)
+	__end__([<p>__end__</p>]):::last
+	__start__ --> chat\3aguard_input;
+	await_admin -. &nbsp;end&nbsp; .-> __end__;
+	await_admin -. &nbsp;record&nbsp; .-> record_reservation;
+	chat\3a__end__ -. &nbsp;done&nbsp; .-> __end__;
+	chat\3a__end__ -. &nbsp;queue&nbsp; .-> queue_for_admin;
+	queue_for_admin --> await_admin;
+	record_reservation -. &nbsp;done&nbsp; .-> __end__;
+	record_reservation -. &nbsp;deferred&nbsp; .-> defer_recording;
+	defer_recording --> __end__;
+	subgraph chat
+	chat\3aguard_input(guard_input)
+	chat\3aclassify_intent(classify_intent)
+	chat\3aretrieve(retrieve)
+	chat\3ainfo_agent(info_agent)
+	chat\3ainfo_tools(info_tools<hr/><small><em>__tools = get_prices, get_working_hours, check_availability, estimate_parking_price, get_my_reservations</em></small>)
+	chat\3areservation(reservation)
+	chat\3asmalltalk(smalltalk)
+	chat\3aguard_output(guard_output)
+	chat\3a__end__(<p>__end__</p>)
+	chat\3aclassify_intent -.-> chat\3areservation;
+	chat\3aclassify_intent -. &nbsp;info&nbsp; .-> chat\3aretrieve;
+	chat\3aclassify_intent -.-> chat\3asmalltalk;
+	chat\3aguard_input -. &nbsp;blocked&nbsp; .-> chat\3a__end__;
+	chat\3aguard_input -. &nbsp;ok&nbsp; .-> chat\3aclassify_intent;
+	chat\3ainfo_agent -. &nbsp;done&nbsp; .-> chat\3aguard_output;
+	chat\3ainfo_agent -. &nbsp;tools&nbsp; .-> chat\3ainfo_tools;
+	chat\3ainfo_tools --> chat\3ainfo_agent;
+	chat\3areservation --> chat\3aguard_output;
+	chat\3aretrieve --> chat\3ainfo_agent;
+	chat\3asmalltalk --> chat\3aguard_output;
+	chat\3aguard_output --> chat\3a__end__;
+	end
+	classDef default fill:#f2f0ff,line-height:1.2
+	classDef first fill-opacity:0
+	classDef last fill:#bfb6fc

@@ -21,7 +21,7 @@ from datetime import datetime, timedelta
 from parking_admin.store import MAX_BACKOFF_S, backoff
 from parking_bot.db import ReservationStatus, run_schema_transaction
 from parking_bot.db.models import Reservation
-from parking_bot.db.session import DEMO_THREAD_ID
+from parking_bot.db.session import DEMO_THREAD_ID, SQLITE_BEGIN_OPTION
 from sqlalchemy import DateTime, Engine, Integer, String, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
@@ -88,8 +88,19 @@ class ExportStore:
         run_schema_transaction(engine, _Base.metadata.create_all)
 
     @contextmanager
-    def _tx(self) -> Iterator[Session]:
+    def _tx(self, *, immediate: bool = False) -> Iterator[Session]:
+        """One transaction; ``immediate``: take the write lock before the first read.
+
+        A read-then-write transaction must be ``immediate`` on SQLite: a deferred one
+        that read a WAL snapshot and then writes after another connection committed
+        fails at once with ``database is locked`` (SQLITE_BUSY_SNAPSHOT, for which
+        the busy handler is not used). Same mechanism as stage 1's
+        ``create_reservation`` and ``run_schema_transaction``; other dialects lock
+        the row with ``FOR UPDATE`` instead (the option is ignored there).
+        """
         with self._session_factory() as session, session.begin():
+            if immediate:
+                session.connection(execution_options={SQLITE_BEGIN_OPTION: "IMMEDIATE"})
             yield session
 
     def _cas(self, reservation_id: int, *conditions, **values) -> bool:
@@ -149,6 +160,39 @@ class ExportStore:
                 claimed.append(export)
         return claimed
 
+    def claim(
+        self, reservation_id: int, now: datetime, *, lease_s: int = EXPORT_LEASE_S
+    ) -> Export | None:
+        """Claim one row (same lease CAS as ``claim_due``); ``None`` if it is not due.
+
+        Not due = unknown id, already final (written/skipped), leased by another
+        worker or waiting for its retry back-off. Used by stage 4's graph node, which
+        writes the reservation it just saw approved instead of the oldest due row.
+        """
+        with self._session_factory() as session:
+            row = session.scalars(
+                select(ExportRow).where(
+                    ExportRow.reservation_id == reservation_id,
+                    ExportRow.status.in_(RETRYING),
+                    ExportRow.next_attempt_at.is_(None) | (ExportRow.next_attempt_at <= now),
+                )
+            ).first()
+            export = None if row is None else _to_dto(row)
+        if export is None:
+            return None
+        unchanged = (
+            ExportRow.next_attempt_at.is_(None)
+            if export.next_attempt_at is None
+            else ExportRow.next_attempt_at == export.next_attempt_at
+        )
+        claimed = self._cas(
+            reservation_id,
+            ExportRow.status.in_(RETRYING),
+            unchanged,
+            next_attempt_at=now + timedelta(seconds=lease_s),
+        )
+        return export if claimed else None
+
     def mark_written(self, reservation_id: int, outcome: str, writer: str, now: datetime) -> bool:
         return self._cas(
             reservation_id,
@@ -177,8 +221,8 @@ class ExportStore:
         ``permanent`` errors (bad data, conflict, integrity) are ``failed`` at once and
         retried only at the capped interval, so an operator fix heals them.
         """
-        with self._tx() as session:
-            row = session.get(ExportRow, reservation_id)
+        with self._tx(immediate=True) as session:
+            row = session.get(ExportRow, reservation_id, with_for_update=True)
             if row is None or row.status not in RETRYING:
                 return None
             row.attempts += 1

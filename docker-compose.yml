@@ -21,6 +21,18 @@
 # the stage 3 image (`serve-admin` = stage 2 admin API + worker + export extension) and
 # reaches the MCP server over the private compose network with the MCP_API_KEY. Set
 # MCP_EXPORT_MODE=off in stage3/.env to get the plain stage 2 behaviour.
+#
+# Stage 4 - the whole system as ONE LangGraph (chat -> admin approval -> MCP recording):
+#   PIPELINE_CHAT_KEY=<random, >= 16 chars, different from the other keys> in stage4/.env
+#   docker compose up -d orchestrator             # milvus, ingest, pipeline-init, mcp-server first
+#   docker compose run --rm chat                  # customer REPL (HTTP client of the orchestrator)
+#   curl -H "X-API-Key: ..." localhost:8080/admin/pipeline/openapi.json   # all routes (/docs: PIPELINE_API_DOCS=true)
+#   docker compose exec mcp-server cat /app/exports/confirmed_reservations.txt
+# The orchestrator is the single owner of its checkpoint file (pipeline_checkpoints.db)
+# and shares the database volume with the stage 2/3 services (one source of truth, unique
+# reservation ids for the shared MCP server). Run either `admin-api` + `hitl-chat`
+# (stages 2/3) or `orchestrator` + `chat` (stage 4) - both on one database is safe
+# (leases + CAS) but runs two workers. `chat` gets only stage4/.env (the chat key).
 
 x-stage1: &stage1
   build:
@@ -65,6 +77,25 @@ x-stage3: &stage3
       required: false
     - path: ./stage3/.env
       required: false
+
+x-stage4: &stage4
+  build:
+    context: .
+    dockerfile: stage4/Dockerfile
+    args:
+      SPACY_MODEL: en_core_web_sm
+  image: ai-langchain/stage4:local
+  env_file:
+    - path: ./stage1/.env
+      required: false
+    - path: ./stage2/.env
+      required: false
+    - path: ./stage3/.env
+      required: false
+    - path: ./stage4/.env
+      required: false
+  volumes:
+    - parking_var:/app/var
 
 services:
   # Single-container Milvus standalone: embedded etcd + local storage
@@ -186,6 +217,61 @@ services:
       stage1-ingest:
         condition: service_completed_successfully
       admin-api:
+        condition: service_healthy
+
+  # Stage 4, one-shot: schema + seed + escalations + export outbox (idempotent).
+  pipeline-init:
+    <<: *stage4
+    command: ["init-db"]
+    restart: "no"
+    healthcheck:
+      disable: true
+
+  # Stage 4 orchestrator: customer chat API + admin API + worker + resumer + MCP client.
+  # Keys come from the env files (deliberately not set here). Starts while the MCP
+  # server is down: approvals are recorded later by the outbox worker.
+  orchestrator:
+    <<: *stage4
+    command: ["serve"]
+    environment:
+      PIPELINE_API_HOST: 0.0.0.0
+      VECTOR_DB_URI: http://milvus:19530
+      MCP_SERVER_URL: http://mcp-server:8765/mcp
+    ports:
+      - "127.0.0.1:8080:8080"
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=4)"
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    depends_on:
+      pipeline-init:
+        condition: service_completed_successfully
+      stage1-ingest:
+        condition: service_completed_successfully
+      mcp-server:
+        condition: service_started
+
+  # Stage 4 customer REPL: an HTTP client; holds only PIPELINE_CHAT_KEY (stage4/.env).
+  chat:
+    <<: *stage4
+    command: ["chat", "--url", "http://orchestrator:8080"]
+    env_file:
+      - path: ./stage4/.env
+        required: false
+    volumes: []
+    stdin_open: true
+    tty: true
+    healthcheck:
+      disable: true
+    depends_on:
+      orchestrator:
         condition: service_healthy
 
 volumes:

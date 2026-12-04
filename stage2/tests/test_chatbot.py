@@ -1,10 +1,11 @@
 import sqlite3
 
 import pytest
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.sqlite import SqliteSaver
 from parking_bot.db import ReservationStatus
 
-from parking_admin.chatbot import HitlReply, build_hitl_chatbot, is_status_question
+from parking_admin.chatbot import HitlChatbot, HitlReply, build_hitl_chatbot, is_status_question
 from tests.fakes import BOOKING_TURNS, PLATE, book, make_llm
 
 
@@ -168,3 +169,83 @@ def test_chat_side_timeout_without_the_admin_process(hitl_bot, store, clock):
     (timeout,) = hitl_bot.collect_notices("t1")
     assert "has not responded yet" in timeout and store.get(rid).timed_out_at is not None
     assert hitl_bot.collect_notices("t1") == [] and not hitl_bot.is_waiting("t1")
+
+
+def test_default_graph_factory_and_class_are_unchanged(hitl_bot):
+    assert type(hitl_bot) is HitlChatbot
+    assert set(hitl_bot.graph.get_graph().nodes) == {
+        "__start__",
+        "chat",
+        "queue_for_admin",
+        "await_admin",
+        "__end__",
+    }
+
+
+def test_custom_graph_factory_and_chatbot_class_are_used(
+    settings, brain, knowledge_base, repository, guardrails, clock, store, admin_repo
+):
+    from parking_admin.hitl_graph import build_hitl_graph
+
+    seen: dict = {}
+
+    def factory(deps, checkpointer, **kwargs):
+        seen.update(kwargs)
+        return build_hitl_graph(deps, checkpointer, **kwargs)
+
+    class MyBot(HitlChatbot):
+        pass
+
+    bot = build_hitl_chatbot(
+        settings,
+        llm=make_llm(brain),
+        knowledge_base=knowledge_base,
+        repository=repository,
+        guardrails=guardrails,
+        checkpointer=InMemorySaver(),
+        clock=clock,
+        store=store,
+        admin_repo=admin_repo,
+        graph_factory=factory,
+        chatbot_cls=MyBot,
+    )
+    try:
+        assert isinstance(bot, MyBot)
+        assert set(seen) == {"store", "admin_repo", "clock", "outcome_text"}
+        assert seen["store"] is store and seen["admin_repo"] is admin_repo
+        for text in BOOKING_TURNS:
+            reply = bot.ask(text, "custom")
+        assert reply.awaiting_admin  # the factory's graph is the one that runs
+    finally:
+        bot.close()
+
+
+def test_thread_locks_are_released_when_unused_and_still_serialise():
+    import threading
+
+    from parking_admin.chatbot import ThreadLocks
+
+    locks = ThreadLocks()
+    for i in range(500):  # many distinct conversations: no permanent entries
+        with locks.hold(f"t{i}"):
+            assert len(locks) == 1
+    assert len(locks) == 0
+
+    inside, overlap = [], []
+    started = threading.Barrier(4)
+
+    def turn():
+        started.wait()
+        with locks.hold("same"):
+            inside.append(1)
+            if len(inside) > 1:
+                overlap.append(1)
+            threading.Event().wait(0.01)
+            inside.pop()
+
+    threads = [threading.Thread(target=turn) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert overlap == [] and len(locks) == 0

@@ -30,6 +30,9 @@ from parking_admin.models import OutcomeKind, ResumeSignal
 from parking_admin.store import EscalationStore
 
 OutcomeText = Callable[[ReservationRecord, OutcomeKind], str]
+#: ``(deps, checkpointer, *, store, admin_repo, clock, outcome_text) -> graph``, the
+#: signature of ``build_hitl_graph`` (stage 4 passes an extended graph)
+GraphFactory = Callable[..., CompiledStateGraph]
 INTERRUPT_TYPE = "admin_approval"
 
 

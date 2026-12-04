@@ -309,3 +309,83 @@ def test_failing_notice_does_not_stop_the_round(
         approve(service, rid)
     assert exporter.dispatch_once() == 2
     assert all(store.get(rid).status == "written" for rid in ids)
+
+
+def test_export_one_writes_now_and_replays_as_duplicate(exporter, service, repository, sink):
+    rid = reserve(repository).id
+    approve(service, rid)
+    attempt = exporter.export_one(rid)
+    assert (attempt.status, attempt.error_code) == ("written", None)
+    assert len(sink.lines()) == 1
+    assert exporter.export_one(rid).status == "written"  # final row: reported, not rewritten
+    assert len(sink.lines()) == 1
+
+
+def test_export_one_after_a_lost_reply_is_duplicate(exporter, service, repository, sink, clock):
+    exporter.writer = LoseReplyOnce(exporter.writer)
+    rid = reserve(repository).id
+    approve(service, rid)
+    assert exporter.export_one(rid).status == "deferred"  # line written, reply lost
+    clock.advance(seconds=3)
+    assert exporter.export_one(rid).status == "duplicate"  # the journal answers the replay
+    assert len(sink.lines()) == 1
+
+
+def test_export_one_busy_while_the_worker_holds_the_lease(exporter, service, repository, clock):
+    rid = reserve(repository).id
+    approve(service, rid)
+    assert exporter.store.claim_due(clock(), lease_s=120)  # the worker claimed it
+    assert exporter.export_one(rid).status == "busy"
+    assert exporter.export_one(999).status == "skipped"  # never queued
+    assert exporter.export_one(999).error_code == "not_queued"
+
+
+def test_export_one_deferred_failed_and_skipped(exporter, service, repository, server, clock):
+    server.down = True
+    rid = reserve(repository).id
+    approve(service, rid)
+    attempt = exporter.export_one(rid)
+    assert (attempt.status, attempt.error_code) == ("deferred", "unreachable")
+    retry = exporter.export_one(rid)  # back-off running: deferred at once, no wait
+    assert (retry.status, retry.error_code) == ("deferred", "unreachable")
+    server.down = False
+    clock.advance(seconds=3)
+    assert exporter.export_one(rid).status == "written"
+
+    bad = reserve(repository, plate="BB-22").id
+    approve(service, bad)
+    exporter.writer = AlwaysInvalid()
+    attempt = exporter.export_one(bad)
+    assert (attempt.status, attempt.error_code) == ("failed", "invalid_input")
+
+    rejected = reserve(repository, plate="CC-33").id
+    approve(service, rejected, "reject")
+    exporter.store.enqueue(rejected, clock())  # e.g. queued by hand: never exportable
+    assert exporter.export_one(rejected).status == "skipped"
+
+
+class AlwaysInvalid:
+    name = "mcp"
+
+    def write(self, entry):
+        raise WriteError(ErrorCode.INVALID_INPUT)
+
+    def check(self):
+        return True
+
+    def close(self):
+        pass
+
+
+def test_attempt_helpers_map_rows():
+    from parking_mcp.exporter import attempt_of, error_code
+    from parking_mcp.outbox import Export
+
+    def row(status, outcome=None, last_error=None):
+        return Export(7, status, 1, outcome, "mcp", START, None, None, last_error)
+
+    assert attempt_of(row("written", "duplicate")).status == "duplicate"
+    assert attempt_of(row("skipped")).status == "skipped"
+    assert attempt_of(row("queued", last_error="timeout: x")).error_code == "timeout"
+    assert error_code(row("failed", last_error="weird text")) == "internal"
+    assert error_code(row("queued")) is None

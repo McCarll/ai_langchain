@@ -303,3 +303,20 @@ def test_person_span_is_clipped_at_a_line_break():
     assert _clip_person_at_newline("PERSON", 17, 18, 0.85, text) is None
     other = _clip_person_at_newline("EMAIL_ADDRESS", 0, 5, 1.0, text)
     assert other is not None and other.text == "Name:"
+
+
+@pytest.mark.presidio
+def test_price_abbreviation_max_is_not_masked_as_a_person():
+    guard = create_guardrails(Settings(_env_file=None))
+    for text in (
+        "- Standard: 3.50 EUR per started hour, max. 28.00 EUR per 24 hours",
+        "Daily max: 28.00 EUR.",
+    ):
+        assert guard.check_output(text).text == text
+
+
+def test_lowercase_max_span_is_a_false_positive_but_the_name_max_is_not():
+    from parking_bot.guardrails.pii import _is_false_positive
+
+    assert _is_false_positive(PIISpan("PERSON", 0, 3, 0.85, "max"))
+    assert not _is_false_positive(PIISpan("PERSON", 0, 3, 0.85, "Max"))

@@ -171,6 +171,7 @@ cleaning, `end <= start`, datetimes without offset, id < 1 or > 2^31 - 1.
 | Admin process crashes after the decision commit, before the hook | the reconciler (every tick) queues approved rows missing from the outbox (last `MCP_RECONCILE_LOOKBACK_H` hours; older ones only via `parking-mcp backfill`) |
 | Crash after the server wrote, before the reply / `mark_written` | the lease (`MCP_SEND_LEASE_S`) runs out, the retry gets `duplicate`: still one line |
 | Server crash mid-write | the journal intent was fsync'd first; on the next append the torn half line is truncated and the retry writes it once |
+| Two workers fail at the same moment | `mark_failed` (read, then write the attempt count and back-off) runs in a `BEGIN IMMEDIATE` transaction, so it waits for the write lock instead of failing with "database is locked" (before: the round failed and the row waited for the lease; regression test in `tests/test_outbox.py`) |
 | Two workers / two processes / two containers on one volume | outbox claims are compare-and-set with a lease; the file is guarded by `threading.Lock` + an OS file lock (`filelock`), one `write(2)` per line on an `O_APPEND` fd |
 | File rotated with `parking-mcp rotate-output` | file + journal archived as `<file>.<UTC time>`; the idempotency keys are carried into the new journal, so a late retry is still `duplicate` (see [Operations](#operations-and-recovery)) |
 | File moved, deleted, truncated or the last line edited externally | `IntegrityError`: fail closed, server `/health` = 503 `degraded` (reason in the server log); recovery: inspect, then `parking-mcp rotate-output --accept-external-change` |
@@ -422,6 +423,9 @@ demo.
 
 ## Known limitations
 
+* `opentelemetry-api` is pinned `<1.46` (`pyproject.toml`, same bound as stages 2 and 4):
+  fastapi 0.165's built-in telemetry passes positional arguments that 1.46 made
+  keyword-only, so every admin API request failed with 500 in a fresh install.
 * No TLS in process; one shared key (no per-client identities or scopes).
 * Append-only: a reservation cancelled *after* it was written is not retracted.
 * The approval time in the one ambiguous hour at the end of daylight saving time is

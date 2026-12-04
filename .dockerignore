@@ -1,4 +1,4 @@
-# Build context of stage2/ and stage3/Dockerfile is the repository root (stage1 uses stage1/.dockerignore).
+# Build context of stage2/, stage3/ and stage4/Dockerfile is the repository root (stage1 uses stage1/.dockerignore).
 **/.git
 **/.venv
 **/.env
@@ -15,3 +15,5 @@ stage1/docs
 stage1/eval
 docs
 PLAN.md
+stage4/docs
+stage4/eval

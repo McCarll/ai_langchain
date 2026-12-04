@@ -57,3 +57,51 @@ def test_backoff_is_capped():
     assert backoff(1) == timedelta(seconds=2)
     assert backoff(10) == timedelta(seconds=60)
     assert backoff(10_000, max_s=300) == timedelta(seconds=300)  # no overflow
+
+
+def test_mark_failed_under_write_contention_never_raises_database_locked(tmp_path):
+    # Regression: a deferred read-then-write transaction failed with "database is
+    # locked" (SQLITE_BUSY_SNAPSHOT, no busy handler) when another connection
+    # committed between the read and the write; mark_failed now uses BEGIN IMMEDIATE.
+    import threading
+
+    from parking_bot.db import create_db_engine, create_session_factory
+
+    engine = create_db_engine(f"sqlite:///{tmp_path / 'contention.db'}")
+    try:
+        EscalationStore.ensure_schema(engine)
+        store = EscalationStore(create_session_factory(engine))
+        total = 240
+        for rid in range(1, total + 1):
+            store.enqueue(rid, f"t{rid}", FIXED_NOW)
+        errors: list[BaseException] = []
+        results: list[str | None] = []
+        lock = threading.Lock()
+
+        def sender():
+            for rid in range(1, total + 1, 2):
+                store.mark_sent(rid, "console", None, FIXED_NOW)
+
+        def failer(start: int):
+            for rid in range(start, total + 1, 4):
+                try:
+                    status = store.mark_failed(rid, "boom", FIXED_NOW, max_attempts=5)
+                except Exception as exc:
+                    with lock:
+                        errors.append(exc)
+                else:
+                    with lock:
+                        results.append(status)
+
+        threads = [threading.Thread(target=sender)] + [
+            threading.Thread(target=failer, args=(s,)) for s in (2, 4)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert errors == []
+        assert results == ["queued"] * (total // 2)
+        assert store.counts()["sent"] == total // 2
+    finally:
+        engine.dispose()

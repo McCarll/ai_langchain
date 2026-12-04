@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 from parking_admin.sanitize import redact_secrets
@@ -31,11 +33,39 @@ from parking_bot.reservation import Clock
 
 from parking_mcp.config import McpSettings
 from parking_mcp.models import ErrorCode, ReservationEntry
-from parking_mcp.outbox import FAILED, ExportStore
+from parking_mcp.outbox import FAILED, QUEUED, SKIPPED, WRITTEN, Export, ExportStore
 from parking_mcp.writers import DirectFileWriter, ReservationWriter, WriteError, writer_name
 
 logger = logging.getLogger(__name__)
 APPROVED = ReservationStatus.APPROVED.value
+
+
+AttemptStatus = Literal["written", "duplicate", "skipped", "deferred", "failed", "busy"]
+
+
+@dataclass(frozen=True, slots=True)
+class ExportAttempt:
+    """Result of ``export_one``; ``error_code`` is a generic ``ErrorCode`` value only."""
+
+    status: AttemptStatus
+    error_code: str | None = None
+
+
+def error_code(row: Export) -> str | None:
+    """The generic code at the start of the stored error text (never customer data)."""
+    if not row.last_error:
+        return None
+    word = row.last_error.split(":", 1)[0].strip()
+    return word if word in {c.value for c in ErrorCode} else ErrorCode.INTERNAL.value
+
+
+def attempt_of(row: Export) -> ExportAttempt:
+    """A final outbox row as an attempt result (written -> its journal outcome)."""
+    if row.status == WRITTEN:
+        return ExportAttempt("duplicate" if row.outcome == "duplicate" else "written")
+    if row.status == SKIPPED:
+        return ExportAttempt("skipped")
+    return ExportAttempt("deferred", error_code(row))
 
 
 def is_exportable(record: ReservationRecord) -> bool:
@@ -192,6 +222,39 @@ class ReservationExporter:
             return 1
         self._fail(rid, previous, error)
         return 0 if error.permanent else None
+
+    def export_one(self, reservation_id: int) -> ExportAttempt:
+        """Claim and write one specific row now (stage 4's graph node uses it).
+
+        The same lease CAS and ``_export`` as ``dispatch_once``, so the worker and this
+        call never write a row at the same time and the MCP journal answers a replay
+        with ``duplicate``. ``busy``: another worker holds the lease of a first
+        attempt (it is final soon, the caller may poll). ``deferred``: an earlier
+        attempt failed (``last_error`` set: its retry back-off runs, or a retry is in
+        flight), so it is not worth waiting for - the outbox retries it.
+        """
+        claimed = self.store.claim(
+            reservation_id, self.clock(), lease_s=self.settings.mcp_send_lease_s
+        )
+        if claimed is None:
+            return self._not_claimed(reservation_id)
+        outcome = self._export(reservation_id, claimed.status)
+        row = self.store.get(reservation_id)
+        if row is None:  # pragma: no cover - rows are never deleted
+            return ExportAttempt("failed", ErrorCode.INTERNAL.value)
+        if row.status in (QUEUED, FAILED):
+            return ExportAttempt("deferred" if outcome is None else "failed", error_code(row))
+        return attempt_of(row)
+
+    def _not_claimed(self, reservation_id: int) -> ExportAttempt:
+        row = self.store.get(reservation_id)
+        if row is None:
+            return ExportAttempt("skipped", "not_queued")
+        if row.status in (QUEUED, FAILED):
+            if row.last_error is not None:  # back-off after a failure: do not wait
+                return ExportAttempt("deferred", error_code(row))
+            return ExportAttempt("busy")
+        return attempt_of(row)
 
     def flush(self, *, max_rounds: int = 100) -> dict[str, int]:
         """Reconcile, then dispatch until nothing is due (CLI ``parking-mcp flush``)."""

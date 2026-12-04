@@ -103,5 +103,12 @@ class Reservation(Base):
     )
     thread_id: Mapped[str] = mapped_column(String(64), index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    # Administrator decision (stage 2). Nullable so older databases upgrade in place
+    # (see ``session.ensure_columns``).
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    decided_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    decision_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    #: when the customer was told about the decision (delivered exactly once)
+    user_notified_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     space: Mapped[Space] = relationship(back_populates="reservations")

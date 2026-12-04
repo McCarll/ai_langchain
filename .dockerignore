@@ -1,0 +1,17 @@
+# Build context of stage2/Dockerfile is the repository root (stage1 uses stage1/.dockerignore).
+**/.git
+**/.venv
+**/.env
+**/var
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/.ruff_cache
+**/.mypy_cache
+**/.coverage
+**/coverage.xml
+**/tests
+stage1/docs
+stage1/eval
+docs
+PLAN.md

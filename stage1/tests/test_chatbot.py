@@ -159,3 +159,30 @@ def test_reply_lists_tool_calls_of_the_current_turn(
     assert first.tool_calls == [{"name": "get_prices", "args": {}}]
     second = bot.ask("and again?", "t")
     assert second.tool_calls == [{"name": "get_prices", "args": {}}]  # not accumulated
+
+
+def test_build_chatbot_uses_graph_builder(
+    settings, knowledge_base, repository, regex_guardrails, clock
+):
+    seen = {}
+
+    def builder(deps, checkpointer):
+        seen["deps"], seen["checkpointer"] = deps, checkpointer
+        from parking_bot.graph import build_graph
+
+        return build_graph(deps, checkpointer)
+
+    checkpointer = InMemorySaver()
+    bot = build_chatbot(
+        settings,
+        llm=_llm(),
+        knowledge_base=knowledge_base,
+        repository=repository,
+        guardrails=regex_guardrails,
+        checkpointer=checkpointer,
+        clock=clock,
+        graph_builder=builder,
+    )
+    assert seen["checkpointer"] is checkpointer
+    assert seen["deps"].repository is repository and seen["deps"].clock is clock
+    assert bot.ask("tram?", "t").text == "Tram lines 2 and 7."

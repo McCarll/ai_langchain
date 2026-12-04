@@ -1,10 +1,18 @@
-# Milvus standalone + Stage 1 chatbot.
+# Milvus standalone + Stage 1 chatbot + Stage 2 admin API / HITL chat.
 #
-#   docker compose up -d milvus                 # start the vector database
-#   docker compose run --rm stage1 chat         # runs the one-shot `stage1-ingest` first
-#   docker compose run --rm stage1 ingest       # re-ingest manually (idempotent)
+#   docker compose up -d milvus                   # start the vector database
+#   docker compose run --rm stage1 chat           # stage 1 bot (runs the one-shot stage1-ingest first)
+#   docker compose run --rm stage1 ingest         # re-ingest manually (idempotent)
 #
-# Without Docker, Stage 1 runs on Milvus Lite (a local file) - see stage1/README.md.
+#   # stage 2: put ADMIN_API_KEY=<random, >= 16 chars> into stage2/.env first
+#   docker compose up -d admin-api                # runs db-init once; http://localhost:8000/docs
+#   docker compose run --rm hitl-chat             # customer chat that waits for the administrator
+#   docker compose logs -f admin-api              # console notifier output (approval requests)
+#
+# All services share one volume (parking_var -> /app/var): the SQLite database is how the
+# chat process and the admin process communicate. `db-init` creates/seeds it once before
+# the stage 2 services start (initialisation is also safe when processes start in
+# parallel, e.g. together with stage1-ingest). Without Docker, see the stage READMEs.
 
 x-stage1: &stage1
   build:
@@ -18,7 +26,22 @@ x-stage1: &stage1
   environment:
     VECTOR_DB_URI: http://milvus:19530
   volumes:
-    - stage1_var:/app/var
+    - parking_var:/app/var
+
+x-stage2: &stage2
+  build:
+    context: .
+    dockerfile: stage2/Dockerfile
+    args:
+      SPACY_MODEL: en_core_web_sm
+  image: ai-langchain/stage2:local
+  env_file:
+    - path: ./stage1/.env
+      required: false
+    - path: ./stage2/.env
+      required: false
+  volumes:
+    - parking_var:/app/var
 
 services:
   # Single-container Milvus standalone: embedded etcd + local storage
@@ -61,6 +84,46 @@ services:
       stage1-ingest:
         condition: service_completed_successfully
 
+  # One-shot: schema + seed of the shared SQLite database for the stage 2 services.
+  db-init:
+    <<: *stage2
+    command: ["init-db"]
+    restart: "no"
+    healthcheck:
+      disable: true
+
+  # Admin side: REST API + notifier worker. Needs no Milvus; the LLM (OPENAI_API_KEY)
+  # is only used by the admin agent for free-text messages. ADMIN_API_KEY comes from
+  # stage2/.env (env_file) - it is deliberately not set here, so the file is not
+  # overridden by an empty value. Without it the service exits with a clear message.
+  admin-api:
+    <<: *stage2
+    command: ["serve"]
+    environment:
+      ADMIN_API_HOST: 0.0.0.0
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+
+  # Customer side: the stage 1 graph inside the HITL parent graph (interactive).
+  hitl-chat:
+    <<: *stage2
+    command: ["chat"]
+    stdin_open: true
+    tty: true
+    environment:
+      VECTOR_DB_URI: http://milvus:19530
+    healthcheck:
+      disable: true
+    depends_on:
+      stage1-ingest:
+        condition: service_completed_successfully
+      admin-api:
+        condition: service_healthy
+
 volumes:
   milvus_data:
-  stage1_var:
+  parking_var:

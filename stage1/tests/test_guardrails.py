@@ -1,3 +1,5 @@
+import re
+
 import pytest
 
 from parking_bot.config import Settings
@@ -11,7 +13,7 @@ from parking_bot.guardrails import (
     create_pii_detector,
 )
 from parking_bot.guardrails.injection import InjectionCheck, normalise_for_matching
-from parking_bot.guardrails.pii import PIIMasker, luhn_valid
+from parking_bot.guardrails.pii import PIIMasker, PIISpan, luhn_valid
 from tests.fakes import ScriptedChatModel
 
 STAFF_NOTE = (
@@ -228,3 +230,55 @@ def test_presidio_false_positives_are_suppressed(presidio_guardrails):
     assert presidio_guardrails.check_output(text).text == text
     plate = presidio_guardrails.check_output("the plate is ab-1234 for car")
     assert plate.text == "the plate is <CAR_PLATE> for car"  # not mislabelled as PERSON
+
+
+# ------------------------------------------------------- three-part plates (AB-123-CD)
+def test_own_plate_with_three_groups_not_masked(regex_guardrails):
+    text = "Your reservation for car AB-123-CD has been submitted."
+    result = regex_guardrails.check_output(text, allow_values=["John", "Smith", "AB-123-CD"])
+    assert result.text == text
+
+
+def test_other_plate_with_three_groups_fully_masked(regex_guardrails):
+    result = regex_guardrails.check_output("The car AB-123-CD is parked at B1-01.")
+    assert result.text == "The car <CAR_PLATE> is parked at B1-01."  # no "-CD" leftover
+
+
+def test_partial_detector_match_inside_own_value_is_allowed():
+    class PartialPlateDetector:  # mimics a detector that only catches "AB-123"
+        name = "partial"
+
+        def analyze(self, text, entities):
+            match = re.search(r"ab[- ]123", text, re.IGNORECASE)
+            assert match is not None
+            return [PIISpan("CAR_PLATE", match.start(), match.end(), 0.9, match.group())]
+
+    masker = PIIMasker(PartialPlateDetector())
+    own = masker.mask("car ab 123 cd", ["CAR_PLATE"], allow_values=["AB-123-CD"])
+    assert own.text == "car ab 123 cd" and not own.masked
+    other = masker.mask("car AB-123 and more", ["CAR_PLATE"], allow_values=["AB-123-CD"])
+    assert other.text == "car <CAR_PLATE> and more"
+
+
+@pytest.mark.presidio
+def test_presidio_three_group_plates(presidio_guardrails):
+    own = "Thank you, John! Your request for car AB-123-CD has been submitted."
+    assert presidio_guardrails.check_output(own, ["John", "Smith", "AB-123-CD"]).text == own
+    other = presidio_guardrails.check_output("The car AB-123-CD is parked here.")
+    assert other.text == "The car <CAR_PLATE> is parked here."
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Open 06:00-23:00 daily.",
+        "Type-2 and CCS-2 connectors, up to 22 kW.",
+        "Level B1-01 to B1-40.",
+        "COVID-19 rules no longer apply.",
+        "Bring your e-ticket, gate 3-A.",
+        "Use lift A-2 to level -1.",
+    ],
+)
+def test_three_part_plate_pattern_leaves_ordinary_text_alone(regex_guardrails, text):
+    """The optional third plate group must not widen matches into normal wording."""
+    assert regex_guardrails.check_output(text).text == text

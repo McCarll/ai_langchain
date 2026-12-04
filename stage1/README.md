@@ -115,6 +115,11 @@ bot> Sorry, I can't help with that. I can only share public information about Ci
      your own reservation.
 ```
 
+Three-part plates such as `AB-123-CD` work the same way: the output guardrail keeps the
+user's own plate intact (`... for car AB-123-CD has been submitted.`) and masks somebody
+else's plate as a whole (`<CAR_PLATE>`, no dangling `-CD`). Earlier versions matched only
+`AB-123` and produced `<CAR_PLATE>-CD`; `tests/test_guardrails.py` has regression tests.
+
 If a value is invalid, the bot explains why and asks for that field again. Examples: a
 start time in the past, a time outside opening hours, end before start, a stay shorter
 than 30 minutes or longer than 14 days, a local time that does not exist or is ambiguous
@@ -153,7 +158,12 @@ evaluation).
 `create_reservation` checks availability and inserts in one write-locked transaction
 (`BEGIN IMMEDIATE` on SQLite, `SELECT ... FOR UPDATE` on the candidate spaces on server
 databases), so concurrent requests from threads or processes cannot double-book a space.
-A threaded regression test covers this. Money is handled as `Decimal`.
+A threaded regression test covers this. Schema set-up (`init_db`) runs in one
+`BEGIN IMMEDIATE` transaction with lock retries (`db.run_schema_transaction`), so several
+processes starting on one fresh database file (as in docker compose) neither fail with
+"database is locked" nor apply the seed twice; a subprocess test covers it. File
+databases use WAL with an explicit busy timeout, and SQL error texts never contain bound
+values (`hide_parameters`). Money is handled as `Decimal`.
 
 ### Guardrails
 
@@ -228,7 +238,7 @@ ruff check . && ruff format --check .
 mypy                   # type check of src/
 ```
 
-191 tests in 14 modules, at least 2 per source module, 96% line coverage. The tests use
+216 tests in 15 modules, at least 2 per source module, 96% line coverage (at the time of writing). The tests use
 a scripted fake chat model (`tests/fakes.py`). It supports `bind_tools` and
 `with_structured_output`, which `GenericFakeChatModel` does not. They also use hashing
 embeddings, in-memory and temporary SQLite databases, and a temporary Milvus Lite file.

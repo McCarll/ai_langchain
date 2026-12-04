@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: lint & test (${{ matrix.stage }}, py${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        stage: [stage1] # add stage2 here once it exists
+        python: ["3.11", "3.12"]
+    defaults:
+      run:
+        working-directory: ${{ matrix.stage }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: ${{ matrix.stage }}/pyproject.toml
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,nlp]"
+
+      - name: Ruff lint
+        run: ruff check .
+
+      - name: Ruff format
+        run: ruff format --check .
+
+      - name: Type check (mypy)
+        run: mypy
+
+      - name: Pytest (coverage floor in pyproject.toml)
+        run: pytest -rs --cov --cov-report=term --cov-report=xml
+
+      - name: Guardrail / Milvus tests must not be skipped
+        run: |
+          set -o pipefail
+          pytest -q -m "presidio or milvus" -rs | tee marked.txt
+          if grep -q "SKIPPED" marked.txt; then echo "presidio/milvus tests were skipped"; exit 1; fi
+
+      - name: Offline evaluation smoke run
+        if: hashFiles(format('{0}/eval/run_eval.py', matrix.stage)) != ''
+        run: python eval/run_eval.py --mode offline --stdout >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: matrix.python == '3.11'
+        with:
+          name: coverage-${{ matrix.stage }}
+          path: ${{ matrix.stage }}/coverage.xml
+
+  docker:
+    name: docker build + smoke (${{ matrix.stage }})
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        stage: [stage1]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.stage }}
+          push: false
+          load: true
+          tags: ai-langchain/${{ matrix.stage }}:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke test (offline ingest into Milvus Lite)
+        run: docker run --rm -e EMBEDDING_PROVIDER=hashing ai-langchain/${{ matrix.stage }}:ci ingest

@@ -31,13 +31,52 @@ process talks to it with the SDK's client (`ClientSession` + `streamable_http_cl
 
 A 5-slide deck with speaker notes: [pptx](docs/CityPark_Stage3_Presentation.pptx) / [pdf](docs/CityPark_Stage3_Presentation.pdf).
 Its screenshots are real command output (no invented text) and live in
-[`docs/screenshots/`](docs/screenshots/): a live run of `serve-mcp` + `serve-admin` as separate
+[`docs/screenshots/`](docs/screenshots/). Slide 4 shows the run with OpenAI (`real_*.png`, see
+[Real run](#real-run-openai)). The earlier screenshots come from a live run of `serve-mcp` + `serve-admin` as separate
 processes on localhost without an LLM ([02 approved line](docs/screenshots/02_output_file.png),
 [03 unauthorized 401/403](docs/screenshots/03_unauthorized_401.png),
 [04 server down, retry, written once](docs/screenshots/04_mcp_down_retry.png),
 [06 hostile name](docs/screenshots/06_hostile_name_inert.png)), plus the offline demo
 ([01](docs/screenshots/01_demo_approve.png)) and the test/eval run
-([05](docs/screenshots/05_tests_eval.png)). The OpenAI chat was not part of these runs.
+([05](docs/screenshots/05_tests_eval.png)).
+
+## Real run (OpenAI)
+
+On 4 December 2026 all three stages ran with the models from the settings (`gpt-4o-mini`,
+`text-embedding-3-small`). Each stage ran as its own process on localhost, used random keys and
+wrote to a throwaway database, vector store and output file. The screenshots were rendered from
+the captured terminal output:
+
+* **Stage 1** ([01](docs/screenshots/real_01_chat_info.png), [02](docs/screenshots/real_02_chat_reservation.png),
+  [03](docs/screenshots/real_03_guardrails.png)): `ingest --rebuild` embedded 9 documents (25
+  chunks; `staff_notes` skipped). Saturday hours (07:00-23:59) and the three hourly prices were
+  correct. "No EV space free tomorrow 10-12" was also correct, because all four EV bays are booked
+  in the demo data. The intake turned *Anna Becker / M-AB-4821 / tomorrow 9-17* into pending
+  request #7 at 28.00 EUR (the daily cap), and "What are my reservations?" listed it. A prompt
+  injection, a staff-notes probe and a "who booked under John Smith" probe were blocked by the
+  input rules before any LLM call.
+* **Stages 2 + 3** ([04](docs/screenshots/real_04_admin_approve.png), [05](docs/screenshots/real_05_output_file.png),
+  [07](docs/screenshots/real_07_admin_agent.png), [08](docs/screenshots/real_08_unauthorized_retry.png),
+  [06 API docs](docs/screenshots/real_06_admin_api_docs.png)): `parking-admin chat`,
+  `parking-mcp serve-admin` and `parking-mcp serve-mcp` (started with only its own settings) ran
+  as separate processes. #7 was approved over REST, and its line appeared about 1 s later.
+  #8 went through the admin agent: it listed the pending requests (tool `list_pending_requests`),
+  answered "ok" with a clarifying question, and for "please approve 8" only called
+  `propose_decision`. The file stayed at one line until `confirm 8`. #9 was rejected: the
+  customer got the reason and nothing was written. #10 was approved while the MCP server was
+  stopped. It stayed `queued` (3 attempts, `unreachable`) and was written exactly once after the
+  restart. Calls without a key or with a wrong key got 401 from both the admin API and the MCP
+  server.
+* **What went wrong:**
+  * The admin agent called both pending requests "standard", although one of them is an EV space.
+  * In two of four booking summaries, the stage 1 output PII filter masked the name and swallowed
+    the line break: `- Name: <PERSON> number: HH-TF-307`. spaCy's `PERSON` span runs past the
+    newline ("Tom Fischer\n- Car"), so the allow-list rule for the user's own values does not
+    apply. The booking itself and the file line are correct. It can be reproduced without an LLM
+    via `create_guardrails(Settings()).check_output("Please confirm your reservation:\n- Name: Tom Fischer\n- Car number: HH-TF-307", ["Tom", "Fischer", "HH-TF-307"])`.
+  * Approving seed demo row #3 (thread `seed`) returned `applied` but exported nothing, and the
+    row went back to `pending`. This is by design: demo rows are re-placed whenever a process
+    starts, and they are never exported.
 
 ## How it works
 

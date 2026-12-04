@@ -282,3 +282,24 @@ def test_presidio_three_group_plates(presidio_guardrails):
 def test_three_part_plate_pattern_leaves_ordinary_text_alone(regex_guardrails, text):
     """The optional third plate group must not widen matches into normal wording."""
     assert regex_guardrails.check_output(text).text == text
+
+
+@pytest.mark.presidio
+def test_own_name_is_not_swallowed_with_the_next_label_in_a_summary():
+    """spaCy tagged 'Tom Fischer\\n- Car' as one PERSON; the mask ate the line break."""
+    guard = create_guardrails(Settings(_env_file=None))
+    text = "Please confirm your reservation:\n- Name: Tom Fischer\n- Car number: HH-TF-307"
+    result = guard.check_output(text, allow_values=["Tom", "Fischer", "HH-TF-307"])
+    assert result.text == text
+
+
+def test_person_span_is_clipped_at_a_line_break():
+    from parking_bot.guardrails.pii import _clip_person_at_newline
+
+    text = "Name: Tom Fischer\n- Car"
+    start = text.index("Tom")
+    span = _clip_person_at_newline("PERSON", start, len(text), 0.85, text)
+    assert span is not None and span.text == "Tom Fischer"
+    assert _clip_person_at_newline("PERSON", 17, 18, 0.85, text) is None
+    other = _clip_person_at_newline("EMAIL_ADDRESS", 0, 5, 1.0, text)
+    assert other is not None and other.text == "Name:"

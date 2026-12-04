@@ -242,6 +242,26 @@ def _build_presidio_analyzer(spacy_model: str):
     return analyzer
 
 
+def _clip_person_at_newline(
+    entity_type: str, start: int, end: int, score: float, text: str
+) -> PIISpan | None:
+    """Build a span; a PERSON never runs across lines.
+
+    spaCy sometimes tags ``"Tom Fischer\\n- Car"`` as one PERSON. Clipping at the first
+    line break keeps the real name (so the user's own-value allow-list can match it)
+    and stops the mask from swallowing the line break and the next label.
+    """
+    if entity_type == "PERSON":
+        newline = text.find("\n", start, end)
+        if newline != -1:
+            end = newline
+        while end > start and text[end - 1].isspace():
+            end -= 1
+        if end <= start:
+            return None
+    return PIISpan(entity_type, start, end, score, text[start:end])
+
+
 class PresidioPIIDetector:
     """Presidio AnalyzerEngine backed by a spaCy model, unioned with the regex rules.
 
@@ -262,7 +282,9 @@ class PresidioPIIDetector:
             text=text, language="en", entities=list(entities), score_threshold=self._threshold
         )
         spans = [
-            PIISpan(r.entity_type, r.start, r.end, r.score, text[r.start : r.end]) for r in results
+            clipped
+            for r in results
+            if (clipped := _clip_person_at_newline(r.entity_type, r.start, r.end, r.score, text))
         ]
         return postprocess_spans(spans + self._backstop.analyze(text, entities))
 

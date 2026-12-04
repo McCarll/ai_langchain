@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
@@ -32,6 +32,7 @@ from parking_admin import __version__
 from parking_admin.admin_agent import AdminAgent, looks_like_decision, parse_command
 from parking_admin.admin_agent_tools import build_admin_tools, build_agent_tools
 from parking_admin.config import AdminSettings
+from parking_admin.extensions import AdminExtension
 from parking_admin.messages import format_period
 from parking_admin.models import (
     AdminDecision,
@@ -103,6 +104,7 @@ class AdminService:
         agent: AdminAgent,
         settings: AdminSettings,
         clock: Clock,
+        extensions: Sequence[AdminExtension] = (),
     ) -> None:
         self.admin_repo = admin_repo
         self.repo = repo
@@ -111,6 +113,9 @@ class AdminService:
         self.agent = agent
         self.settings = settings
         self.clock = clock
+        #: hooks called after every committed decision and on every worker round
+        #: (stage 3 appends its exporter here); see ``parking_admin.extensions``
+        self.extensions: list[AdminExtension] = list(extensions)
         self._secrets = [
             s.get_secret_value()
             for s in (settings.telegram_bot_token, settings.admin_api_key)
@@ -205,6 +210,18 @@ class AdminService:
             reason=decision.reason,
             now=self.clock(),
         )
+        # The decision is committed: extensions run for applied decisions and for
+        # replays (so a lost side effect heals) and can never undo or break it.
+        for extension in self.extensions:
+            try:
+                extension.on_decision(result.record, result)
+            except Exception as exc:
+                logger.error(
+                    "Extension %s failed on the decision of #%d: %s",
+                    getattr(extension, "name", "?"),
+                    decision.reservation_id,
+                    type(exc).__name__,  # type only: texts may contain customer data
+                )
         if result.applied:
             logger.info(
                 "Request #%d %s via %s", decision.reservation_id, status.value, decision.source
@@ -261,6 +278,28 @@ class AdminService:
                     continue
                 report.auto_rejected.append(record.id)
         return report
+
+    def tick_extensions(self) -> None:
+        """One periodic round of every extension (called by the worker)."""
+        for extension in self.extensions:
+            try:
+                extension.tick()
+            except Exception as exc:
+                logger.error(
+                    "Extension %s tick failed: %s",
+                    getattr(extension, "name", "?"),
+                    type(exc).__name__,
+                )
+
+    def _extension_health(self) -> dict[str, dict]:
+        details: dict[str, dict] = {}
+        for extension in self.extensions:
+            name = getattr(extension, "name", type(extension).__name__)
+            try:
+                details[name] = dict(extension.health())
+            except Exception as exc:
+                details[name] = {"degraded": True, "error": type(exc).__name__}
+        return details
 
     def _send_text(self, text: str) -> None:
         try:
@@ -396,12 +435,15 @@ class AdminService:
     def health(self) -> dict:
         """Public liveness + overall state (``degraded``: a request is not delivered)."""
         failed = self.store.counts().get(FAILED, 0)
-        return {"status": "degraded" if failed else "ok", "version": __version__}
+        degraded = bool(failed) or any(
+            details.get("degraded") for details in self._extension_health().values()
+        )
+        return {"status": "degraded" if degraded else "ok", "version": __version__}
 
     def health_details(self) -> dict:
         """Counts for authenticated callers (``GET /admin/health``)."""
         counts = self.store.counts()
-        return {
+        details = {
             **self.health(),
             "pending": len(self.admin_repo.list_by_status(ReservationStatus.PENDING, limit=1000)),
             "queued": counts.get("queued", 0),
@@ -409,6 +451,9 @@ class AdminService:
             "failed": counts.get(FAILED, 0),
             "notifier": self.notifier.name,
         }
+        if self.extensions:
+            details["extensions"] = self._extension_health()
+        return details
 
 
 def create_admin_service(

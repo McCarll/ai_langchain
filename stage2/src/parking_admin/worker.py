@@ -1,7 +1,7 @@
 """Background worker of the admin process.
 
-* loop thread: every ``admin_sweep_interval_s`` dispatch queued requests and sweep
-  (reminders, timeouts, auto-reject);
+* loop thread: every ``admin_sweep_interval_s`` dispatch queued requests, sweep
+  (reminders, timeouts, auto-reject) and run one round of the extensions (stage 3);
 * inbound thread (only with an ``InboundSource``, e.g. Telegram long polling): turns
   admin replies into decisions (buttons) or agent interpretations (free text).
 
@@ -41,7 +41,11 @@ class Worker:
 
     # ------------------------------------------------------------ one round
     def run_once(self) -> None:
-        for step in (self.service.dispatch_queued, self.service.sweep):
+        for step in (
+            self.service.dispatch_queued,
+            self.service.sweep,
+            self.service.tick_extensions,
+        ):
             try:
                 step()
             except Exception:

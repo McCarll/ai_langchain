@@ -295,6 +295,18 @@ summarised both; a bare "ok" asked which request was meant (no tool call, no pro
 until `confirm 2`; "approve the first one but only until 15:00" was refused as a
 modification. (Single manual run, not part of CI.)
 
+## Extension hook (used by stage 3)
+
+`AdminService(..., extensions=[...])` (also a public, mutable `service.extensions` list)
+accepts objects implementing `parking_admin.extensions.AdminExtension`:
+`on_decision(record, result)` is called right after `decide` committed a decision (also for
+an idempotent replay, so a lost side effect can heal), `tick()` runs once per worker round
+(after dispatch and sweep, via `AdminService.tick_extensions`), and `health()` returns
+`{"degraded": bool, ...}`. Any degraded extension turns `/health` into `degraded`;
+`/admin/health` shows the details under `extensions`. An extension that raises is logged
+(type only) and can never break or roll back a decision or stop the worker. Without
+extensions stage 2 behaves exactly as before. Stage 3 plugs its MCP exporter in here.
+
 ## Security notes
 
 * API key comparison uses `hmac.compare_digest`. `serve` refuses to start without a key,

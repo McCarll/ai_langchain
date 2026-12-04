@@ -8,8 +8,9 @@ reservation details over several turns of conversation. Guardrails protect sensi
 |---|---|---|
 | [`stage1/`](stage1/README.md) | RAG chatbot: info answers, reservation slot filling, guardrails, evaluation | implemented |
 | [`stage2/`](stage2/README.md) | Human-in-the-loop admin agent: a second LangChain agent, admin REST API, console/Telegram notifier, LangGraph `interrupt()` / `Command(resume=...)` | implemented |
+| [`stage3/`](stage3/README.md) | Approved reservations written to a text file by a secured MCP server (official MCP Python SDK, streamable HTTP, Bearer key, idempotent journal, outbox + retries) | implemented |
 
-Presentations (5 slides each, with speaker notes in the .pptx): Stage 1 [pptx](stage1/docs/CityPark_Presentation.pptx) / [pdf](stage1/docs/CityPark_Presentation.pdf); Stage 2 [pptx](stage2/docs/CityPark_Stage2_Presentation.pptx) / [pdf](stage2/docs/CityPark_Stage2_Presentation.pdf).
+Presentations (5 slides each, with speaker notes in the .pptx): Stage 1 [pptx](stage1/docs/CityPark_Presentation.pptx) / [pdf](stage1/docs/CityPark_Presentation.pdf); Stage 2 [pptx](stage2/docs/CityPark_Stage2_Presentation.pptx) / [pdf](stage2/docs/CityPark_Stage2_Presentation.pdf); Stage 3 [pptx](stage3/docs/CityPark_Stage3_Presentation.pptx) / [pdf](stage3/docs/CityPark_Stage3_Presentation.pdf).
 
 ## Architecture (Stage 1)
 
@@ -104,6 +105,40 @@ parking-admin serve                                          # terminal 1: http:
 parking-admin chat                                           # terminal 2: book, then approve in terminal 3
 ```
 
+## Confirmed reservations via MCP (Stage 3)
+
+After an approval, a stage 2 extension queues the reservation in an outbox (same database);
+the admin worker sends it with the official MCP client to a separate **MCP server**
+(`parking-mcp serve-mcp`, FastMCP over streamable HTTP behind Host/Origin, body-size, Bearer
+key and rate-limit middleware). Its only tool, `record_confirmed_reservation`, cleans and
+escapes the fields and appends exactly one line per reservation id:
+
+```
+John Smith | AB-123-CD | 2030-01-08 09:00 - 2030-01-08 17:00 | 2030-01-07 10:05:12+01:00
+```
+
+```mermaid
+flowchart LR
+    A[Admin agent + human<br/>confirm 7] --> D[AdminService.decide<br/>commit]
+    D -->|extension hook| O[(reservation_exports<br/>outbox)]
+    W[worker tick<br/>reconcile + leased claim] --> O
+    W -->|MCP tools/call<br/>Bearer key| M[MCP server<br/>one tool, no path arg]
+    M --> J[intent journal<br/>fsync + file lock]
+    J --> F[(confirmed_reservations.txt)]
+```
+
+The LLM never writes: the export runs only for human-recorded decisions. Delivery is at
+least once (outbox, leases, capped back-off, `/health` degraded on persistent failure), the
+effect exactly once (journal keyed by reservation id; retries answer `duplicate`).
+
+```bash
+cd stage3
+pip install -e "../stage1[nlp]" && pip install -e ../stage2 && pip install -e ".[dev]"
+parking-mcp demo --offline --scenario approve     # or reject | timeout | mcp-down; no key needed
+parking-mcp serve-mcp                             # terminal 1 (MCP_API_KEY in stage3/.env)
+parking-mcp serve-admin                           # terminal 2 (stage 2 admin API + exporter)
+```
+
 ## Quick start
 
 ```bash
@@ -125,24 +160,27 @@ docker compose up -d milvus
 docker compose run --rm stage1 chat   # the one-shot stage1-ingest service runs first
 
 cp stage2/.env.example stage2/.env   # set ADMIN_API_KEY (>= 16 random characters)
-docker compose up -d admin-api        # stage 2 admin API on :8000 (runs db-init first; requests appear in its log)
+cp stage3/.env.example stage3/.env   # set MCP_API_KEY (>= 32 random characters)
+docker compose up -d admin-api        # db-init + mcp-server + admin API on :8000 (requests appear in its log)
 docker compose run --rm hitl-chat     # stage 2 customer chat that waits for the administrator
+docker compose exec mcp-server cat /app/exports/confirmed_reservations.txt
 ```
 
 ## Repository layout
 
 ```
 .
-├── docker-compose.yml        # Milvus + stage1-ingest + stage1 + db-init + admin-api + hitl-chat (shared volume)
-├── .dockerignore             # for stage2/Dockerfile (its build context is the repository root)
+├── docker-compose.yml        # Milvus + stage1-ingest + stage1 + db-init + mcp-server + admin-api + hitl-chat
+├── .dockerignore             # for stage2/ and stage3/Dockerfile (build context = repository root)
 ├── .github/workflows/ci.yml  # ruff + mypy + pytest (+ offline eval/demo, docker build), matrix
 ├── stage1/                   # RAG chatbot (see stage1/README.md)
-└── stage2/                   # human-in-the-loop admin agent (see stage2/README.md)
+├── stage2/                   # human-in-the-loop admin agent (see stage2/README.md)
+└── stage3/                   # MCP server for confirmed reservations (see stage3/README.md)
 ```
 
 ## CI
 
-GitHub Actions runs a matrix over `stage1` and `stage2` and Python 3.11/3.12. Each stage
+GitHub Actions runs a matrix over `stage1`, `stage2` and `stage3` and Python 3.11/3.12. Each stage
 runs `ruff check`, `ruff format --check`, `mypy` and `pytest --cov` (90% floor).
 
 * Stage 1 also checks that the Presidio/Milvus tests were not skipped and runs the
@@ -151,7 +189,14 @@ runs `ruff check`, `ruff format --check`, `mypy` and `pytest --cov` (90% floor).
   test (chat process, `parking-admin serve` process, restarted chat process). It then
   runs the three offline demo scenarios and the offline HITL evaluation.
 
-Both evaluation reports go to the job summary. Both Docker images are then built and
-smoke-tested (stage 1 with `ingest`, stage 2 with `demo --offline`); for stage 2 the job
-also validates `docker compose config` and checks `/health` of a running `serve`
-container.
+* Stage 3 installs `../stage1[nlp]` and `../stage2` first. Its tests include real MCP
+  round trips, cross-process tests with real sockets (`serve-mcp` killed and restarted,
+  `serve-admin` + `serve-mcp` end to end) and multi-process file writers. It then runs the
+  four offline demo scenarios, the offline MCP evaluation, a `serve-mcp` smoke test
+  (`/health` ok, unauthenticated `POST /mcp` = 401) and `bandit`.
+
+The evaluation reports go to the job summary. The Docker images are then built and
+smoke-tested (stage 1 with `ingest`, stage 2 with `demo --offline`, stage 3 with
+`demo --offline --scenario mcp-down`); the job also validates `docker compose config` and
+checks `/health` of running `serve` (stage 2) and `serve-mcp` (stage 3, plus 401 without
+the key) containers.

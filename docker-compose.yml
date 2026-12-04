@@ -1,18 +1,26 @@
-# Milvus standalone + Stage 1 chatbot + Stage 2 admin API / HITL chat.
+# Milvus standalone + Stage 1 chatbot + Stage 2 HITL chat + Stage 3 MCP export.
 #
 #   docker compose up -d milvus                   # start the vector database
 #   docker compose run --rm stage1 chat           # stage 1 bot (runs the one-shot stage1-ingest first)
 #   docker compose run --rm stage1 ingest         # re-ingest manually (idempotent)
 #
-#   # stage 2: put ADMIN_API_KEY=<random, >= 16 chars> into stage2/.env first
-#   docker compose up -d admin-api                # runs db-init once; http://localhost:8000/docs
+#   # stage 2 + 3: ADMIN_API_KEY=<random, >= 16 chars> in stage2/.env and
+#   # MCP_API_KEY=<random, >= 32 chars> in stage3/.env first
+#   docker compose up -d admin-api                # db-init once + mcp-server; http://localhost:8000/docs
 #   docker compose run --rm hitl-chat             # customer chat that waits for the administrator
 #   docker compose logs -f admin-api              # console notifier output (approval requests)
+#   docker compose exec mcp-server cat /app/exports/confirmed_reservations.txt
 #
 # All services share one volume (parking_var -> /app/var): the SQLite database is how the
 # chat process and the admin process communicate. `db-init` creates/seeds it once before
 # the stage 2 services start (initialisation is also safe when processes start in
 # parallel, e.g. together with stage1-ingest). Without Docker, see the stage READMEs.
+#
+# Stage 3: approved reservations are written by `mcp-server` (the only service that mounts
+# the `reservations_out` volume; it does not mount the database volume). `admin-api` runs
+# the stage 3 image (`serve-admin` = stage 2 admin API + worker + export extension) and
+# reaches the MCP server over the private compose network with the MCP_API_KEY. Set
+# MCP_EXPORT_MODE=off in stage3/.env to get the plain stage 2 behaviour.
 
 x-stage1: &stage1
   build:
@@ -42,6 +50,21 @@ x-stage2: &stage2
       required: false
   volumes:
     - parking_var:/app/var
+
+x-stage3: &stage3
+  build:
+    context: .
+    dockerfile: stage3/Dockerfile
+    args:
+      SPACY_MODEL: en_core_web_sm
+  image: ai-langchain/stage3:local
+  env_file:
+    - path: ./stage1/.env
+      required: false
+    - path: ./stage2/.env
+      required: false
+    - path: ./stage3/.env
+      required: false
 
 services:
   # Single-container Milvus standalone: embedded etcd + local storage
@@ -92,21 +115,62 @@ services:
     healthcheck:
       disable: true
 
-  # Admin side: REST API + notifier worker. Needs no Milvus; the LLM (OPENAI_API_KEY)
-  # is only used by the admin agent for free-text messages. ADMIN_API_KEY comes from
-  # stage2/.env (env_file) - it is deliberately not set here, so the file is not
-  # overridden by an empty value. Without it the service exits with a clear message.
+  # Stage 3 MCP server: one tool (record_confirmed_reservation), Bearer key from
+  # stage3/.env, writes /app/exports/confirmed_reservations.txt. Published on the host's
+  # loopback only; read-only root file system, writes only to its own volume.
+  mcp-server:
+    <<: *stage3
+    command: ["serve-mcp"]
+    # least privilege: only stage3/.env (MCP_API_KEY ...), not the OpenAI key; the server
+    # prints times as the admin process sends them, so it needs no TIMEZONE.
+    # Log rotation: docker compose exec mcp-server parking-mcp rotate-output
+    env_file:
+      - path: ./stage3/.env
+        required: false
+    environment:
+      MCP_HOST: 0.0.0.0
+      MCP_ALLOWED_HOSTS: mcp-server:8765,localhost:8765,127.0.0.1:8765
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - reservations_out:/app/exports
+    read_only: true
+    tmpfs:
+      - /tmp
+    restart: unless-stopped
+
+  # Admin side: REST API + notifier worker (stage 2) + MCP export (stage 3). Needs no
+  # Milvus; the LLM (OPENAI_API_KEY) is only used by the admin agent for free-text
+  # messages. ADMIN_API_KEY (stage2/.env) and MCP_API_KEY (stage3/.env) come from the
+  # env files - deliberately not set here, so the files are not overridden by empty
+  # values. Without them the service exits with a clear message. It starts even while
+  # the MCP server is down: approvals are queued in the outbox and written later.
   admin-api:
-    <<: *stage2
-    command: ["serve"]
+    <<: *stage3
+    command: ["serve-admin"]
     environment:
       ADMIN_API_HOST: 0.0.0.0
+      MCP_SERVER_URL: http://mcp-server:8765/mcp
+    volumes:
+      - parking_var:/app/var
     ports:
       - "8000:8000"
     restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
     depends_on:
       db-init:
         condition: service_completed_successfully
+      mcp-server:
+        condition: service_started
 
   # Customer side: the stage 1 graph inside the HITL parent graph (interactive).
   hitl-chat:
@@ -127,3 +191,4 @@ services:
 volumes:
   milvus_data:
   parking_var:
+  reservations_out:

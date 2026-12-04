@@ -24,12 +24,16 @@ from langgraph.graph.state import CompiledStateGraph
 
 from parking_bot.config import Settings
 from parking_bot.db import ParkingRepository, create_db_engine, create_session_factory, init_db
+from parking_bot.db.session import SQLITE_BUSY_TIMEOUT_S
 from parking_bot.graph import GraphDependencies, build_graph
 from parking_bot.graph.nodes import message_text
 from parking_bot.guardrails import GuardrailEvent, Guardrails, create_guardrails
 from parking_bot.llm import create_chat_model, create_embeddings
 from parking_bot.reservation import Clock, make_clock
 from parking_bot.vectorstore import KnowledgeBase, create_knowledge_base
+
+#: ``(deps, checkpointer) -> compiled graph``; ``build_graph`` by default.
+GraphBuilder = Callable[[GraphDependencies, BaseCheckpointSaver], CompiledStateGraph]
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,7 +136,9 @@ def create_checkpointer(settings: Settings, *, persistent: bool = True) -> BaseC
     from langgraph.checkpoint.sqlite import SqliteSaver
 
     Path(settings.checkpoint_db_path).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(settings.checkpoint_db_path, check_same_thread=False)
+    conn = sqlite3.connect(
+        settings.checkpoint_db_path, check_same_thread=False, timeout=SQLITE_BUSY_TIMEOUT_S
+    )
     return SqliteSaver(conn)
 
 
@@ -153,7 +159,9 @@ def build_chatbot(
     guardrails: Guardrails | None = None,
     checkpointer: BaseCheckpointSaver | None = None,
     clock: Clock | None = None,
+    graph_builder: GraphBuilder = build_graph,
 ) -> ParkingChatbot:
+    """Wire the chatbot. ``graph_builder`` lets stage 2 wrap the graph (HITL escalation)."""
     llm = llm or create_chat_model(settings)
     if knowledge_base is None:
         knowledge_base = create_knowledge_base(settings, embeddings or create_embeddings(settings))
@@ -177,5 +185,5 @@ def build_chatbot(
         max_active_reservations_per_thread=settings.max_active_reservations_per_thread,
         availability_window_minutes=settings.availability_window_minutes,
     )
-    graph = build_graph(deps, checkpointer if checkpointer is not None else InMemorySaver())
+    graph = graph_builder(deps, checkpointer if checkpointer is not None else InMemorySaver())
     return ParkingChatbot(graph, guardrails, closers=closers)

@@ -27,10 +27,12 @@ from presidio_anonymizer.entities import OperatorConfig, RecognizerResult
 
 logger = logging.getLogger(__name__)
 
-PLATE_PATTERN = r"\b[A-Z]{1,3}[- ]?(?=[A-Z0-9]{0,5}\d)[A-Z0-9]{3,6}\b"
+#: The optional trailing group covers three-part plates such as ``AB-123-CD``; without
+#: it only ``AB-123`` matched and masking left a dangling ``<CAR_PLATE>-CD``.
+PLATE_PATTERN = r"\b[A-Z]{1,3}[- ]?(?=[A-Z0-9]{0,5}\d)[A-Z0-9]{3,6}(?:-[A-Z0-9]{1,3})?\b"
 #: Lower/mixed-case plates are only recognised with a hyphen ("ab-1234"), otherwise
 #: ordinary words followed by numbers ("has 230") would match.
-PLATE_PATTERN_ANY_CASE = r"(?i)\b[A-Z]{1,3}-(?=[A-Z0-9]{0,5}\d)[A-Z0-9]{2,6}\b"
+PLATE_PATTERN_ANY_CASE = r"(?i)\b[A-Z]{1,3}-(?=[A-Z0-9]{0,5}\d)[A-Z0-9]{2,6}(?:-[A-Z0-9]{1,3})?\b"
 #: Our own parking-space ids (B1-01, L1-12, G-EV1, G-D3) are not licence plates.
 SPACE_ID_PATTERN = re.compile(r"^[A-Z]\d?-(?:EV|D)?\d{1,2}$", re.IGNORECASE)
 #: Vehicle brands/models that spaCy likes to tag as PERSON ("Tesla Model 3").
@@ -282,6 +284,23 @@ def _normalise(value: str) -> str:
     return re.sub(r"[^a-z0-9]", "", value.lower())
 
 
+def _occurrences(text: str, values: Iterable[str]) -> list[tuple[int, int]]:
+    """Character ranges where one of ``values`` occurs as a whole value in ``text``.
+
+    Case-insensitive and tolerant to ``-``/space separators between the value's
+    alphanumeric tokens ("AB-123-CD" also finds "ab 123 cd").
+    """
+    ranges: list[tuple[int, int]] = []
+    for value in values:
+        tokens = re.findall(r"[^\W_]+", value)
+        if not tokens:
+            continue
+        body = r"[- ]?".join(re.escape(t) for t in tokens)
+        pattern = re.compile(rf"(?<![^\W_]){body}(?![^\W_])", re.IGNORECASE)
+        ranges.extend((m.start(), m.end()) for m in pattern.finditer(text))
+    return ranges
+
+
 class PIIMasker:
     """Masks detected PII, except values explicitly allowed for this conversation.
 
@@ -314,8 +333,14 @@ class PIIMasker:
         if not text:
             return MaskResult(text, ())
         user_values = [v for v in allow_values if v]
+        # A span lying entirely inside an occurrence of the user's own value is theirs
+        # (guards against a detector matching only part of a value, e.g. a plate).
+        own = _occurrences(text, user_values)
         spans = [
-            s for s in self.detector.analyze(text, entities) if not self._is_allowed(s, user_values)
+            s
+            for s in self.detector.analyze(text, entities)
+            if not any(start <= s.start and s.end <= end for start, end in own)
+            and not self._is_allowed(s, user_values)
         ]
         if not spans:
             return MaskResult(text, ())

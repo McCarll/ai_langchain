@@ -68,6 +68,11 @@ class ReservationRecord:
     end: datetime
     status: str
     thread_id: str
+    created_at: datetime | None = None
+    decided_at: datetime | None = None
+    decided_by: str | None = None
+    reason: str | None = None
+    user_notified_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +101,11 @@ def _to_record(row: Reservation) -> ReservationRecord:
         end=row.end,
         status=row.status.value,
         thread_id=row.thread_id,
+        created_at=row.created_at,
+        decided_at=row.decided_at,
+        decided_by=row.decided_by,
+        reason=row.decision_reason,
+        user_notified_at=row.user_notified_at,
     )
 
 
@@ -104,6 +114,11 @@ class ParkingRepository:
 
     def __init__(self, session_factory: sessionmaker[Session]) -> None:
         self._session_factory = session_factory
+
+    @property
+    def session_factory(self) -> sessionmaker[Session]:
+        """Shared with other repositories on the same database (e.g. the admin one)."""
+        return self._session_factory
 
     def close(self) -> None:
         """Dispose the engine's connection pool (idempotent)."""
@@ -249,6 +264,8 @@ class ParkingRepository:
                 status=ReservationStatus.PENDING,
                 thread_id=thread_id,
             )
+            if now is not None:  # same (local) clock as the rest of the app, not DB UTC
+                row.created_at = now
             session.add(row)
             session.flush()
             session.refresh(row)

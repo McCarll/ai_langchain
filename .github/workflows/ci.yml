@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        stage: [stage1] # add stage2 here once it exists
+        stage: [stage1, stage2]
         python: ["3.11", "3.12"]
     defaults:
       run:
@@ -28,12 +28,21 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           cache: pip
-          cache-dependency-path: ${{ matrix.stage }}/pyproject.toml
+          cache-dependency-path: |
+            stage1/pyproject.toml
+            ${{ matrix.stage }}/pyproject.toml
+
+      # Stage 2 depends on stage 1 as an installed package (not a copy).
+      - name: Install stage 1 (dependency of stage 2)
+        if: matrix.stage == 'stage2'
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e "../stage1[nlp]"
 
       - name: Install
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev,nlp]"
+          if [ "${{ matrix.stage }}" = "stage1" ]; then pip install -e ".[dev,nlp]"; else pip install -e ".[dev]"; fi
 
       - name: Ruff lint
         run: ruff check .
@@ -48,14 +57,23 @@ jobs:
         run: pytest -rs --cov --cov-report=term --cov-report=xml
 
       - name: Guardrail / Milvus tests must not be skipped
+        if: matrix.stage == 'stage1'
         run: |
           set -o pipefail
           pytest -q -m "presidio or milvus" -rs | tee marked.txt
           if grep -q "SKIPPED" marked.txt; then echo "presidio/milvus tests were skipped"; exit 1; fi
 
-      - name: Offline evaluation smoke run
-        if: hashFiles(format('{0}/eval/run_eval.py', matrix.stage)) != ''
+      - name: Offline evaluation smoke run (stage 1)
+        if: matrix.stage == 'stage1'
         run: python eval/run_eval.py --mode offline --stdout >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Offline HITL demo + scenario evaluation (stage 2)
+        if: matrix.stage == 'stage2'
+        run: |
+          parking-admin demo --offline --scenario approve
+          parking-admin demo --offline --scenario reject
+          parking-admin demo --offline --scenario timeout
+          python eval/run_hitl_eval.py --mode offline --stdout >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
         if: matrix.python == '3.11'
@@ -68,18 +86,43 @@ jobs:
     needs: test
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        stage: [stage1]
+        include:
+          - stage: stage1
+            context: stage1
+            file: stage1/Dockerfile
+            smoke: docker run --rm -e EMBEDDING_PROVIDER=hashing ai-langchain/stage1:ci ingest
+          - stage: stage2
+            context: .
+            file: stage2/Dockerfile
+            smoke: docker run --rm ai-langchain/stage2:ci demo --offline
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
       - uses: docker/build-push-action@v6
         with:
-          context: ${{ matrix.stage }}
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
           push: false
           load: true
           tags: ai-langchain/${{ matrix.stage }}:ci
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-      - name: Smoke test (offline ingest into Milvus Lite)
-        run: docker run --rm -e EMBEDDING_PROVIDER=hashing ai-langchain/${{ matrix.stage }}:ci ingest
+          cache-from: type=gha,scope=${{ matrix.stage }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.stage }}
+      - name: Smoke test
+        run: ${{ matrix.smoke }}
+
+      - name: Compose file is valid
+        if: matrix.stage == 'stage2'
+        run: docker compose config --quiet
+
+      - name: Admin API container serves /health
+        if: matrix.stage == 'stage2'
+        run: |
+          docker run -d --name admin-api -p 8000:8000 \
+            -e ADMIN_API_KEY=ci-only-key-not-a-secret-0123456789 ai-langchain/stage2:ci serve
+          for i in $(seq 30); do curl -fsS http://127.0.0.1:8000/health && break; sleep 1; done
+          curl -fsS http://127.0.0.1:8000/health | grep -q '"status":"ok"'
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/admin/health)" = 401
+          docker logs admin-api
+          docker rm -f admin-api

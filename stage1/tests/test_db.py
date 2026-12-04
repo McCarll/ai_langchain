@@ -1,3 +1,5 @@
+import subprocess
+import sys
 import threading
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -15,7 +17,12 @@ from parking_bot.db import (
     create_session_factory,
     init_db,
 )
-from parking_bot.db.session import DEMO_RESERVATIONS, _split_sql, refresh_demo_reservations
+from parking_bot.db.session import (
+    DEMO_RESERVATIONS,
+    _split_sql,
+    ensure_columns,
+    refresh_demo_reservations,
+)
 from tests.conftest import SEED_SQL
 
 DAY = datetime(2030, 1, 8)  # Tuesday
@@ -183,3 +190,81 @@ def test_concurrent_bookings_never_double_book(tmp_path, engine_factory, shared_
     assert len(rejected) == workers - 3
     rows = [r for i in range(workers) for r in shared.list_reservations_for_thread(f"t{i}")]
     assert _overlapping_pairs(rows) == []
+
+
+# --------------------------------------------------------------- schema upgrades
+_DECISION_COLUMNS = ("decided_at", "decided_by", "decision_reason", "user_notified_at")
+
+
+def test_ensure_columns_upgrades_old_schema(tmp_path, engine_factory):
+    """A database created before stage 2 gains the decision columns in place."""
+    engine = engine_factory(f"sqlite:///{tmp_path / 'old.db'}")
+    init_db(engine, SEED_SQL)
+    with engine.begin() as conn:  # turn it into a pre-stage-2 database with one booking
+        for column in _DECISION_COLUMNS:
+            conn.execute(text(f"ALTER TABLE reservations DROP COLUMN {column}"))
+        conn.execute(
+            text(
+                "INSERT INTO reservations (first_name, last_name, car_plate, space_id, start,"
+                " \"end\", status, thread_id) VALUES ('Old', 'Row', 'OL-1234', 'B1-01',"
+                " '2030-01-08 09:00:00', '2030-01-08 10:00:00', 'pending', 'old')"
+            )
+        )
+    assert sorted(ensure_columns(engine)) == sorted(f"reservations.{c}" for c in _DECISION_COLUMNS)
+    assert ensure_columns(engine) == []  # idempotent
+    init_db(engine, SEED_SQL)
+    repo = ParkingRepository(create_session_factory(engine))
+    (record,) = repo.list_reservations_for_thread("old")
+    assert record.first_name == "Old" and record.decided_at is None and record.reason is None
+
+
+def test_file_databases_use_wal_journal(tmp_path, engine_factory):
+    engine = engine_factory(f"sqlite:///{tmp_path / 'wal.db'}")
+    with engine.connect() as conn:
+        assert conn.execute(text("PRAGMA journal_mode")).scalar() == "wal"
+        assert conn.execute(text("PRAGMA busy_timeout")).scalar() == 30_000
+    memory = engine_factory()
+    with memory.connect() as conn:
+        assert conn.execute(text("PRAGMA journal_mode")).scalar() == "memory"
+
+
+def test_record_carries_creation_time_from_the_app_clock(repository):
+    now = datetime(2030, 1, 7, 10, 0)
+    record = repository.create_reservation(_booking(), "t-clock", now=now)
+    assert record.created_at == now and record.decided_by is None
+    assert repository.session_factory is not None
+
+
+_INIT_IN_CHILD = """
+import sys
+from pathlib import Path
+from parking_bot.db import create_db_engine, init_db
+engine = create_db_engine("sqlite:///" + sys.argv[1])
+try:
+    print("seeded" if init_db(engine, Path(sys.argv[2])) else "skipped")
+finally:
+    engine.dispose()
+"""
+
+
+@pytest.mark.parametrize("run", range(2))
+def test_parallel_cold_start_of_one_database_file(tmp_path, engine_factory, run):
+    """Regression: several processes creating the same fresh file at once (compose
+    starts the ingest job, the admin API and the chat together) used to fail with
+    "database is locked" in CREATE TABLE, or could apply the seed twice."""
+    path = tmp_path / f"shared{run}.db"
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", _INIT_IN_CHILD, str(path), str(SEED_SQL)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(6)
+    ]
+    results = [proc.communicate(timeout=60) for proc in procs]
+    assert all(proc.returncode == 0 for proc in procs), [err[-300:] for _, err in results]
+    outcomes = sorted(out.strip() for out, _ in results)
+    assert outcomes == ["seeded"] + ["skipped"] * 5  # exactly one process seeded
+    repo = ParkingRepository(create_session_factory(engine_factory(f"sqlite:///{path}")))
+    assert repo.get_tariff(SpaceType.EV) is not None

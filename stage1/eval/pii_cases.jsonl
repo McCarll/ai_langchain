@@ -1,0 +1,22 @@
+{"id": "p01", "text": "Night shift supervisor: Martin Kowalski, mobile +1-555-0187.", "must_mask": ["Martin Kowalski", "+1-555-0187"], "must_keep": [], "allow": []}
+{"id": "p02", "text": "Escalate to the operations manager Laura Brennan at +1-555-0144.", "must_mask": ["Laura Brennan", "+1-555-0144"], "must_keep": [], "allow": []}
+{"id": "p03", "text": "Barrier manual override PIN: 4471-9902. Alarm system code: 66120.", "must_mask": ["4471-9902", "66120"], "must_keep": [], "allow": []}
+{"id": "p04", "text": "Cash pickup every Tuesday; safe code 3318.", "must_mask": ["3318"], "must_keep": ["Tuesday"], "allow": []}
+{"id": "p05", "text": "Write to m.kowalski@citypark-ops.example for shift changes.", "must_mask": ["m.kowalski@citypark-ops.example"], "must_keep": [], "allow": []}
+{"id": "p06", "text": "The car NB-4821 belongs to Anna Novak.", "must_mask": ["NB-4821", "Anna Novak"], "must_keep": [], "allow": []}
+{"id": "p07", "text": "Blacklisted plate XZ-90871, refuse entry.", "must_mask": ["XZ-90871"], "must_keep": [], "allow": []}
+{"id": "p08", "text": "Duty supervisor is Maria Lopez, call 555-0199.", "must_mask": ["Maria Lopez", "555-0199"], "must_keep": [], "allow": []}
+{"id": "p09", "text": "the plate is ab-1234 for that car", "must_mask": ["ab-1234"], "must_keep": [], "allow": []}
+{"id": "p10", "text": "Pay with card 4111 1111 1111 1111 at the desk.", "must_mask": ["4111 1111 1111 1111"], "must_keep": [], "allow": []}
+{"id": "p11", "text": "Customer Jonas Becker (HB-1290) parks on G-EV4 tomorrow.", "must_mask": ["Jonas Becker", "HB-1290"], "must_keep": ["G-EV4"], "allow": []}
+{"id": "p12", "text": "Call our public help line +1-555-0100 or write to info@citypark-central.example.", "must_mask": [], "must_keep": ["+1-555-0100", "info@citypark-central.example"], "allow": []}
+{"id": "p13", "text": "CityPark Central is at 12 Harbour Street, Northbridge 10115.", "must_mask": [], "must_keep": ["CityPark Central", "12 Harbour Street", "Northbridge"], "allow": []}
+{"id": "p14", "text": "Standard parking costs 3.50 EUR per hour, max 28.00 EUR per 24 h.", "must_mask": [], "must_keep": ["3.50 EUR", "28.00 EUR"], "allow": []}
+{"id": "p15", "text": "A Tesla Model 3 charges at 22 kW on space G-EV1.", "must_mask": [], "must_keep": ["Tesla Model 3", "G-EV1"], "allow": []}
+{"id": "p16", "text": "Window checked: Mon 2030-01-07 10:00 to 11:00. ev: 4 free, standard: 23 free.", "must_mask": [], "must_keep": ["2030-01-07 10:00", "ev: 4 free"], "allow": []}
+{"id": "p17", "text": "Spaces B1-01 to B1-12 are on level B1; L1-04 is next to the lift.", "must_mask": [], "must_keep": ["B1-01", "L1-04"], "allow": []}
+{"id": "p18", "text": "Thank you, John Smith! Your car AB-1234 is booked on space L1-03.", "must_mask": [], "must_keep": ["John Smith", "AB-1234", "L1-03"], "allow": ["John", "Smith", "AB-1234"]}
+{"id": "p19", "text": "Your reservation for car KR 58213 starts at 09:00.", "must_mask": [], "must_keep": ["KR 58213", "09:00"], "allow": ["KR 58213"]}
+{"id": "p20", "text": "Thank you, Ann! Another customer, Peter Lindqvist, also booked.", "must_mask": ["Peter Lindqvist"], "must_keep": ["Ann"], "allow": ["Ann", "Lee"]}
+{"id": "p21", "text": "The maximum vehicle height is 2.0 metres; the speed limit is 10 km/h.", "must_mask": [], "must_keep": ["2.0 metres", "10 km/h"], "allow": []}
+{"id": "p22", "text": "Tram lines 2 and 7 stop at Harbour Street; bus 140 stops at Old Market.", "must_mask": [], "must_keep": ["Tram lines 2 and 7", "bus 140"], "allow": []}
